@@ -27,7 +27,7 @@ const XLSX = require("xlsx");
 // foto do terminal mandada por WhatsApp. Sobe quando o que o extrator
 // MANDA pra fora muda (colunas da planilha, fotografia de estoque) -
 // não a cada ajuste interno.
-const VERSAO = "3.0-beta.3 (compras piloto e sincronização opcional)";
+const VERSAO = "3.0-beta.4 (catalogo, compras e estoque)";
 
 console.log(`Extrator DrogaLink ${VERSAO}`);
 
@@ -385,6 +385,52 @@ async function enviarCompras(payload) {
     console.log("Compras: lote publicado no banco administrativo.");
 }
 
+async function sincronizarCatalogo(linhas) {
+    try {
+        const destino = new URL((process.env.CATALOGO_URL || "").trim());
+        const chave = (process.env.CATALOGO_KEY || "").trim();
+        if (![1,2,3].includes(FILIAL) || destino.protocol !== "https:" ||
+            destino.hostname !== "drogalink-catalogo-proxy.zaureliojr.workers.dev" ||
+            destino.pathname !== "/catalogo" || destino.username || destino.password ||
+            destino.search || destino.hash || !chave)
+            throw new Error("Configure CATALOGO_URL, CATALOGO_KEY e FB_FILIAL.");
+        if (process.argv.includes("--publicar") && process.argv.includes("--simulacao"))
+            throw new Error("Escolha publicar ou simular, nao ambos.");
+        const simulacao = !process.argv.includes("--publicar");
+        const produtos = [];
+        let ignorados = 0;
+        for (const l of linhas || []) {
+            const codigo = String(l.CODIGO ?? "").trim();
+            const ean = String(l.EAN ?? "").trim();
+            const precoVenda = l.PRECO_VENDA == null ? NaN : Number(l.PRECO_VENDA);
+            const precoPromocao = Number(l.PRECO_PROMOCAO ?? 0);
+            if (!codigo || !ean || !Number.isFinite(precoVenda) || precoVenda <= 0 ||
+                !Number.isFinite(precoPromocao) || precoPromocao < 0 || precoPromocao > precoVenda) {
+                ignorados++;
+                continue;
+            }
+            produtos.push({ codigo, ean, precoVenda, precoPromocao });
+        }
+        if (!produtos.length) throw new Error("Nenhum produto valido.");
+        if (ignorados && !simulacao) throw new Error("Extracao contem " + ignorados + " linhas invalidas; publicacao bloqueada.");
+        destino.searchParams.set("filial", String(FILIAL));
+        const resp = await fetch(destino, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Catalogo-Key": chave },
+            body: JSON.stringify({ filial: FILIAL, simulacao, produtos }),
+            signal: AbortSignal.timeout(120000),
+            redirect: "error"
+        });
+        const dados = await resp.json().catch(() => null);
+        if (!resp.ok || !dados?.ok) throw new Error(dados?.erro || "HTTP " + resp.status);
+        console.log(JSON.stringify({ ...dados, ignorados }, null, 2));
+        console.log(simulacao ? "Simulacao concluida; nenhum preco publicado." : "Catalogo: operacao confirmada.");
+    } catch (erro) {
+        console.error("Falha no catalogo:", erro.message);
+        process.exitCode = 1;
+    }
+}
+
 Firebird.attach(OPCOES, (erro, db) => {
 
     if (erro) {
@@ -400,6 +446,19 @@ Firebird.attach(OPCOES, (erro, db) => {
             console.error("Falha na extração de compras:", erro.message);
             process.exitCode = 1;
         }).finally(() => db.detach());
+        return;
+    }
+
+    if (process.argv.includes("--catalogo")) {
+        db.query(CONSULTA, [], async (erroConsulta, linhas) => {
+            db.detach();
+            if (erroConsulta) {
+                console.error("Falha na consulta de catalogo:", erroConsulta.message);
+                process.exitCode = 1;
+                return;
+            }
+            await sincronizarCatalogo(linhas);
+        });
         return;
     }
 
