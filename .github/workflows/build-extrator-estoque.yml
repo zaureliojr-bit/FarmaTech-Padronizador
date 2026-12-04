@@ -1,0 +1,37 @@
+name: Extrator catalogo e estoque
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        working-directory: firebird-extrator
+
+    steps:
+      - name: Baixar codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Compilar extrator
+        run: npm run build:exe
+
+      - name: Disponibilizar executavel
+        uses: actions/upload-artifact@v4
+        with:
+          name: extrator-catalogo-estoque
+          if-no-files-found: error
+          path: |
+            firebird-extrator/dist/extrator.exe
+            firebird-extrator/instalador/agendar-estoque.ps1
+            firebird-extrator/.env.example
