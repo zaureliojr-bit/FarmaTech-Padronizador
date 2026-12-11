@@ -122,7 +122,21 @@ console.log("\n4. configuração e falhas");
         r.posts.length === 0 && r.codigo === 1 && /ESTOQUE_<n>/.test(r.saida), r.saida);
 }
 
-console.log("\n5. o --estoque-vitrine de sempre continua igual");
+console.log("\n5. matriz em PC à parte (FB_FILIAL=0)");
+{
+    const r = rodar({ args: ["--estoque-rede"], linhas: LINHAS }, {
+        FB_FILIAL: "0", ESTOQUE_SYNC_URL: "", ESTOQUE_SYNC_KEY: "",
+        ESTOQUE_SYNC_URL_3: "https://estoque-oliveira.exemplo.dev/estoque", ESTOQUE_SYNC_KEY_3: "k3"
+    });
+    conferir("três publicações, cada uma no destino numerado",
+        r.posts.length === 3 && ["k1", "k2", "k3"].every(k => r.posts.some(p => p.chave === k)) && r.codigo === 0, r.saida);
+
+    const sem = rodar({ args: ["--estoque-rede"], linhas: LINHAS }, { FB_FILIAL: "0" });
+    conferir("sem destino numerado da 3, não cai no destino sem número",
+        sem.posts.length === 2 && !sem.posts.some(p => p.chave === "k3") && sem.codigo === 1, sem.saida);
+}
+
+console.log("\n6. o --estoque-vitrine de sempre continua igual");
 {
     const r = rodar({ args: ["--estoque-vitrine"], linhas: [{ CODIGO: 10, ESTOQUE: 7 }] });
     conferir("publica no destino sem número",
