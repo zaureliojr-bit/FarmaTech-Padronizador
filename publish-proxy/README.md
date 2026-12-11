@@ -75,3 +75,24 @@ curl -X POST https://farmatech-publish-proxy.<seu-usuario>.workers.dev/ \
 
 Deve retornar `{"ok":true,"total":<total no site depois de mesclar>,"enviados":1,"modo":"mesclar"}`
 e o commit aparecer no histórico do repositório `Produtos`.
+
+## Rota `/estoque` e os workers `farmatech-estoque-*`
+
+O mesmo `worker.js` também é publicado uma vez por filial como worker de
+**estoque** (ex.: `farmatech-estoque-oliveira`). Nessas cópias:
+
+- secret `ESTOQUE_SYNC_KEY` (cabeçalho `X-Estoque-Sync-Key`) e
+  `GITHUB_TOKEN`;
+- variável `ESTOQUE_SYNC_ARQUIVO` = o catálogo daquela filial
+  (`produtos.json`, `produtos-prudente-01.json`,
+  `produtos-mb-jdsilvina.json`).
+
+`POST /estoque` com `{ produtos: [{ codigo, estoque }] }` atualiza só o
+`estoque` dos produtos que **já estão** no catálogo, casando por
+`codigo`; códigos que não estão no catálogo são ignorados. Quem chama é
+o `firebird-extrator`: `--estoque-vitrine` em cada loja ou, para lojas
+interligadas, `--estoque-rede` no PC da matriz (ver o README do
+extrator).
+
+Ao atualizar o código, cole o mesmo `worker.js` no worker de publicação
+e em cada `farmatech-estoque-*`.
