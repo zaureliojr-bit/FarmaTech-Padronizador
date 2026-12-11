@@ -27,7 +27,7 @@ const XLSX = require("xlsx");
 // foto do terminal mandada por WhatsApp. Sobe quando o que o extrator
 // MANDA pra fora muda (colunas da planilha, fotografia de estoque) -
 // não a cada ajuste interno.
-const VERSAO = "3.0-beta.4 (catalogo, compras e estoque)";
+const VERSAO = "3.0-beta.5 (catalogo, compras, estoque e estoque da rede)";
 
 console.log(`Extrator DrogaLink ${VERSAO}`);
 
@@ -287,12 +287,12 @@ async function enviarEstoque(linhas) {
 
 }
 
-async function sincronizarEstoqueVitrine(linhas) {
-    const url = (process.env.ESTOQUE_SYNC_URL || "").trim();
+async function sincronizarEstoqueVitrine(linhas,
+    url = process.env.ESTOQUE_SYNC_URL, chave = process.env.ESTOQUE_SYNC_KEY, rotulo = "") {
 
     try {
-        const destino = new URL(url);
-        const chave = (process.env.ESTOQUE_SYNC_KEY || "").trim();
+        const destino = new URL((url || "").trim());
+        chave = (chave || "").trim();
         if (destino.protocol !== "https:" || destino.pathname !== "/estoque" || !chave) {
             throw new Error("Configure a URL HTTPS de estoque e a chave da filial.");
         }
@@ -310,12 +310,89 @@ async function sincronizarEstoqueVitrine(linhas) {
         });
         const dados = await resposta.json().catch(() => null);
         if (!resposta.ok || !dados?.ok) throw new Error(dados?.erro || `HTTP ${resposta.status}`);
-        console.log(`Estoque da vitrine confirmado em ${dados.arquivo}: ${dados.enviados} saldos recebidos.`);
+        console.log(`${rotulo}Estoque da vitrine confirmado em ${dados.arquivo}: ${dados.enviados} saldos recebidos.`);
+        return true;
     } catch (erro) {
-        console.error("Falha na sincronização da vitrine:", erro.message);
+        console.error(`${rotulo}Falha na sincronização da vitrine:`, erro.message);
         process.exitCode = 1;
+        return false;
     }
 }
+
+// ---------------------------------------------------------------------
+// Estoque da rede inteira, lido na matriz (--estoque-rede)
+// ---------------------------------------------------------------------
+//
+// Lojas interligadas no Farmax gravam o saldo de cada filial no MESMO
+// banco, cada uma na sua coluna (ESTOQUE_1, ESTOQUE_2, ESTOQUE_3). Então
+// o PC da matriz lê as três numa consulta só e publica cada saldo no
+// worker de estoque daquela filial - o mesmo destino que o
+// --estoque-vitrine de cada loja usava. As filiais deixam de precisar de
+// extrator ligado (e de PC ligado) pra vitrine ficar em dia.
+//
+// No .env da matriz:
+//   FB_FILIAIS_REDE=3,1,2                 filiais a publicar
+//   ESTOQUE_SYNC_URL_<n> / _KEY_<n>       destino de cada uma (os mesmos
+//                                         valores do .env daquela loja)
+// Para a própria FB_FILIAL valem também ESTOQUE_SYNC_URL/KEY sem número.
+//
+// --simulacao lê e mostra o resumo de cada filial sem publicar nada.
+//
+// Trava: filial cuja coluna veio sem NENHUM produto com saldo não é
+// publicada - isso é coluna errada ou banco não interligado, e publicar
+// zeraria a vitrine inteira daquela loja.
+function filiaisDaRede() {
+    const lista = String(process.env.FB_FILIAIS_REDE || "")
+        .split(",").map(t => t.trim()).filter(Boolean).map(Number);
+    if (!lista.length || lista.some(n => !Number.isInteger(n) || n < 1 || n > 99)
+        || new Set(lista).size !== lista.length) {
+        throw new Error("Configure FB_FILIAIS_REDE no .env (ex.: 3,1,2) - números das filiais na tabela FILIAIS.");
+    }
+    return lista;
+}
+
+function consultaEstoqueRede(filiais) {
+    // Os números já foram validados como inteiros: entram direto no SQL,
+    // como no sufixo() lá em cima.
+    return `
+    SELECT
+        P.CD_PRODUTO                    AS CODIGO,
+        ${filiais.map(n => `P.ESTOQUE_${n} AS ESTOQUE_${n}`).join(",\n        ")}
+    FROM PRODUTOS P
+    WHERE P.STATUS = 'A'
+    ORDER BY P.CD_PRODUTO
+`;
+}
+
+async function publicarEstoqueDaRede(linhas, filiais) {
+    const simulacao = process.argv.includes("--simulacao");
+    if (!linhas?.length) throw new Error("A consulta de estoque não trouxe produtos.");
+
+    for (const n of filiais) {
+        const rotulo = `[filial ${n}] `;
+        const daFilial = linhas.map(l => ({ CODIGO: l.CODIGO, ESTOQUE: l[`ESTOQUE_${n}`] }));
+        const comSaldo = daFilial.filter(l => Number(l.ESTOQUE) > 0);
+        const unidades = comSaldo.reduce((t, l) => t + Number(l.ESTOQUE), 0);
+        console.log(`${rotulo}${daFilial.length} produtos ativos, ${comSaldo.length} com saldo (${Math.round(unidades)} unidades).`);
+
+        if (!comSaldo.length) {
+            console.error(`${rotulo}Nenhum produto com saldo - NÃO publiquei. Confira se a coluna ESTOQUE_${n} é mesmo desta filial e se o banco da matriz está interligado.`);
+            process.exitCode = 1;
+            continue;
+        }
+        if (simulacao) {
+            const amostra = comSaldo.slice(0, 3).map(l => `${l.CODIGO}=${l.ESTOQUE}`).join(", ");
+            console.log(`${rotulo}Simulação: nada publicado. Amostra: ${amostra}`);
+            continue;
+        }
+
+        const propria = n === FILIAL;
+        const url = process.env[`ESTOQUE_SYNC_URL_${n}`] || (propria ? process.env.ESTOQUE_SYNC_URL : "");
+        const chave = process.env[`ESTOQUE_SYNC_KEY_${n}`] || (propria ? process.env.ESTOQUE_SYNC_KEY : "");
+        await sincronizarEstoqueVitrine(daFilial, url, chave, rotulo);
+    }
+}
+
 
 
  // Piloto administrativo: somente leitura, sem envio para a vitrine.
@@ -458,6 +535,29 @@ Firebird.attach(OPCOES, (erro, db) => {
                 return;
             }
             await sincronizarCatalogo(linhas);
+        });
+        return;
+    }
+
+    if (process.argv.includes("--estoque-rede")) {
+        let filiais;
+        try { filiais = filiaisDaRede(); }
+        catch (erroConfig) {
+            db.detach();
+            console.error(erroConfig.message);
+            process.exitCode = 1;
+            return;
+        }
+        db.query(consultaEstoqueRede(filiais), [], async (erroEstoque, linhas) => {
+            db.detach();
+            if (erroEstoque) {
+                console.error("Não consegui ler o estoque da rede:", erroEstoque.message);
+                console.error("Confere FB_FILIAIS_REDE: cada número precisa ter a coluna ESTOQUE_<n> na tabela PRODUTOS.");
+                process.exitCode = 1;
+                return;
+            }
+            try { await publicarEstoqueDaRede(linhas, filiais); }
+            catch (erroRede) { console.error(erroRede.message); process.exitCode = 1; }
         });
         return;
     }
