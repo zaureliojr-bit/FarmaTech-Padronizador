@@ -286,11 +286,11 @@ ficar sem número, em `ESTOQUE_SYNC_URL`/`ESTOQUE_SYNC_KEY`, com
 `FB_FILIAL` = o número dela.)
 
 1. Confira antes, sem publicar nada:
-   `extrator.exe --estoque-rede --simulacao`
+   `.\extrator.exe --estoque-rede --simulacao` (no PowerShell o `.\` é obrigatório)
    Mostra, por filial, quantos produtos têm saldo. Compare alguns
    saldos com o Farmax de cada loja. Se a coluna de alguma filial não
    existir, a mensagem diz qual número conferir em `FB_FILIAIS_REDE`.
-2. Agende: `powershell -ExecutionPolicy Bypass -File agendar-estoque.ps1 -Rede`
+2. Agende: `powershell -ExecutionPolicy Bypass -File .\agendar-estoque.ps1 -Rede`
    (faz uma publicação de verdade antes de criar a tarefa
    `FarmaTechEstoqueRede`, a cada 2 horas). O PC da matriz precisa
    ficar ligado.
