@@ -1160,6 +1160,87 @@ async function avaliarCupom(db, codigoBruto, { subtotal, frete, telefone, km }) 
 
 }
 
+/* ---- o cupom da REDE ------------------------------------------------
+
+   Três unidades do mesmo dono (a Drogaria Mais Barato) vendem num site
+   só, e o pedido cai no banco da unidade que vai entregar. Sem isto, o
+   cupom criado no painel da principal era "Cupom não encontrado" em todo
+   pedido atendido pela Prudente ou pela Jardim Silvina — o cliente via o
+   desconto sumir por causa do CEP que digitou.
+
+   A regra: procura primeiro no banco da unidade (cupom só dela continua
+   funcionando), e, se lá não existe, no banco da principal da rede. O
+   uso é contado no banco de ONDE O CUPOM É — então "uma vez por pessoa"
+   e "limite de 100 usos" valem para a rede inteira, e o painel da
+   principal mostra quanto o cupom descontou nas três.
+
+   A REDE É ESCRITA AQUI, NO SERVIDOR, e não pedida pelo site. Se o site
+   pudesse dizer "use os cupons da loja X", o cliente de uma farmácia de
+   OUTRO dono na plataforma usaria o cupom da Mais Barato e o desconto
+   sairia do caixa de quem não o criou. A chave é a principal; a lista,
+   todas as unidades (a principal inclusa). */
+const REDES = {
+    "mais-barato": ["mais-barato", "prudente-01", "mb-jdsilvina"]
+};
+
+function principalDaRede(slug) {
+    for (const [principal, unidades] of Object.entries(REDES)) {
+        if (unidades.includes(slug)) return principal;
+    }
+    return "";
+}
+
+async function bancoDaPrincipal(env, principal) {
+    const loja = await env.DB.prepare(
+        `SELECT l.slug, a.banco,
+                (SELECT slug FROM lojas WHERE ativo = 1 ORDER BY criado_em LIMIT 1) AS primeira
+           FROM lojas l LEFT JOIN lojas_acesso a ON a.slug = l.slug
+          WHERE l.slug = ?1 AND l.ativo = 1`
+    ).bind(principal).first();
+    return loja ? bancoDaLoja(env, loja) : null;
+}
+
+const NAO_ENCONTRADO = "Cupom não encontrado.";
+
+/* Unidade que ainda não rodou o schema-cupons não tem a tabela: para
+   ela, todo cupom é "não encontrado" — e aí vale o da rede. Antes disto
+   essa falta virava 500 no carrinho. Só a falta da tabela cupons é
+   tolerada; qualquer outro erro sobe. */
+async function avaliarCupomTolerante(db, codigo, contexto) {
+    try {
+        return await avaliarCupom(db, codigo, contexto);
+    } catch (erro) {
+        if (!/no such table:?\s*(main\.)?cupons\b/i.test(String(erro && erro.message))) throw erro;
+        return { valido: false, motivo: NAO_ENCONTRADO };
+    }
+}
+
+/* Devolve o veredito e o banco em que o cupom mora — é nele que o uso
+   tem de ser gravado. */
+async function avaliarCupomNaRede(env, loja, db, codigo, contexto) {
+
+    const local = await avaliarCupomTolerante(db, codigo, contexto);
+    if (local.valido || local.motivo !== NAO_ENCONTRADO) return { avaliado: local, db };
+
+    const principal = principalDaRede(loja && loja.slug);
+    if (!principal || principal === loja.slug) return { avaliado: local, db };
+
+    let dbRede = null;
+    try {
+        dbRede = await bancoDaPrincipal(env, principal);
+    } catch (erro) {
+        /* Principal sem banco ou desligada: o cupom da rede não vale,
+           mas o pedido segue. */
+        console.error("cupom da rede:", erro);
+    }
+    if (!dbRede || dbRede === db) return { avaliado: local, db };
+
+    const daRede = await avaliarCupomTolerante(dbRede, codigo, contexto);
+    if (daRede.valido || daRede.motivo !== NAO_ENCONTRADO) return { avaliado: daRede, db: dbRede };
+
+    return { avaliado: local, db };
+}
+
 function dinheiroBR(v) {
     return "R$ " + numero(v).toFixed(2).replace(".", ",");
 }
@@ -1177,13 +1258,13 @@ function kmBR(v) {
 /* A rota pública: o carrinho pergunta antes de o cliente fechar o
    pedido. Devolve o desconto JÁ CALCULADO — a tela só mostra o número
    que veio daqui, em vez de recalcular e arriscar divergir. */
-async function tratarCupomValidar(request, env, db) {
+async function tratarCupomValidar(request, env, db, loja = null) {
 
     const corpo = await request.json().catch(() => null);
 
     if (!corpo) return json({ erro: "Corpo inválido." }, 400);
 
-    const resultado = await avaliarCupom(db, corpo.codigo, {
+    const { avaliado: resultado } = await avaliarCupomNaRede(env, loja, db, corpo.codigo, {
         subtotal: corpo.subtotal,
         frete: corpo.frete,
         telefone: corpo.telefone,
@@ -1693,11 +1774,17 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
        primeira linha quando o código vem vazio. */
     let cupom = null;
 
+    /* O banco onde o cupom mora: o desta unidade, ou o da principal
+       quando é cupom da rede (ver avaliarCupomNaRede). */
+    let dbDoCupom = db;
+
     if (limparCupom(corpo.cupom)) {
 
-        const avaliado = await avaliarCupom(db, corpo.cupom, {
+        const naRede = await avaliarCupomNaRede(env, loja, db, corpo.cupom, {
             subtotal, frete, telefone
         });
+        const avaliado = naRede.avaliado;
+        dbDoCupom = naRede.db;
 
         /* Cupom recusado não derruba o pedido. O cliente mandou a
            compra; recusar tudo por causa de um código vencido seria
@@ -1821,7 +1908,7 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
 
        O índice único em `ref` é o que torna o reenvio inofensivo: o
        cliente que clica duas vezes não gasta dois usos. */
-    if (cupom) {
+    if (cupom && dbDoCupom === db) {
 
         /* Já contado antes? Então este é um reenvio, e o contador não
            pode subir de novo.
@@ -1854,6 +1941,38 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
 
     // batch roda tudo numa transação: ou o pedido inteiro entra, ou nada
     await db.batch(comandos);
+
+    /* Cupom da rede: o uso é gravado no banco da PRINCIPAL, que é onde o
+       cupom e o limite moram. Não cabe na transação do pedido — são dois
+       bancos —, então vem depois dele: o pedido é o que não pode se
+       perder. Se esta gravação falhar, a venda fica, e o pior caso é um
+       uso a menos no contador, registrado no log.
+
+       Mesma proteção contra reenvio de lá de cima: o ref é único em
+       cupom_usos, e o contador só sobe se aquele ref ainda não contou. */
+    if (cupom && dbDoCupom !== db) {
+        try {
+            const jaContadoNaRede = await dbDoCupom.prepare(
+                `SELECT 1 AS n FROM cupom_usos WHERE ref = ?1`
+            ).bind(ref).first();
+            const naRede = [
+                dbDoCupom.prepare(
+                    `INSERT INTO cupom_usos (codigo, telefone, ref, desconto, quando)
+                     VALUES (?1,?2,?3,?4,?5)
+                     ON CONFLICT(ref) DO NOTHING`
+                ).bind(cupom.codigo, telefone, ref, desconto, criadoEm)
+            ];
+            if (!jaContadoNaRede) {
+                naRede.push(
+                    dbDoCupom.prepare(`UPDATE cupons SET usos = usos + 1 WHERE codigo = ?1`)
+                        .bind(cupom.codigo)
+                );
+            }
+            await dbDoCupom.batch(naRede);
+        } catch (erro) {
+            console.error("uso do cupom da rede não gravado:", ref, cupom.codigo, erro);
+        }
+    }
 
     /* A última etapa do funil, contada aqui e não pelo site: é o único
        lugar que sabe que o pedido entrou mesmo. Fora da transação de
@@ -4980,7 +5099,7 @@ export default {
                 if (cheio) return cheio;
                 const alvo = await lojaPublicaDaURL(request, env);
                 if (alvo.recusa) return alvo.recusa;
-                return await tratarCupomValidar(request, env, alvo.db);
+                return await tratarCupomValidar(request, env, alvo.db, alvo.loja);
             }
 
             /* O funil: uma linha por etapa, sem identificador nenhum.
