@@ -250,3 +250,30 @@ dentro): ele refaz o `.env` perguntando tudo, inclusive
 - Adicionar mais campos (substância, registro ANVISA, NCM, flag de
   controlado - a tabela `PRODUTOS` já tem tudo isso, só falta decidir
   se/como o padronizador vai usar).
+
+## Estoque de todas as filiais pela matriz (`--estoque-rede`)
+
+Em lojas interligadas no Farmax o banco da matriz guarda o saldo de cada
+filial na sua coluna (`ESTOQUE_1`, `ESTOQUE_2`, `ESTOQUE_3`). Assim o PC
+da matriz publica o estoque da vitrine das três lojas sozinho, e as
+filiais não precisam mais deixar o extrator (nem o PC) ligado para isso.
+
+1. No `.env` da matriz, acrescente `FB_FILIAIS_REDE=3,1,2` e, para cada
+   filial que não é a matriz, `ESTOQUE_SYNC_URL_<n>` e
+   `ESTOQUE_SYNC_KEY_<n>` — os mesmos valores de `ESTOQUE_SYNC_URL` e
+   `ESTOQUE_SYNC_KEY` do `.env` daquela loja.
+2. Confira antes, sem publicar nada:
+   `extrator.exe --estoque-rede --simulacao`
+   Mostra, por filial, quantos produtos têm saldo. Compare alguns
+   saldos com o Farmax da própria filial.
+3. Agende na matriz: `powershell -ExecutionPolicy Bypass -File agendar-estoque.ps1 -Rede`
+   (testa uma publicação de verdade antes de criar a tarefa
+   `FarmaTechEstoqueRede`, a cada 2 horas).
+4. Nas filiais, desative a tarefa `FarmaTechEstoqueVitrine` no
+   Agendador de Tarefas — senão as duas publicam o mesmo estoque.
+
+Trava: se a coluna de uma filial vier sem nenhum produto com saldo, essa
+filial não é publicada (seria coluna errada ou banco sem interligação,
+e zeraria a vitrine dela). As outras seguem normalmente.
+
+Teste local, sem Firebird: `node teste-estoque-rede.js`.

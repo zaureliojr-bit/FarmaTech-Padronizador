@@ -23,6 +23,9 @@ jobs:
       - name: Instalar dependencias
         run: npm ci
 
+      - name: Testar estoque da rede
+        run: node teste-estoque-rede.js
+
       - name: Compilar extrator
         run: npm run build:exe
 
