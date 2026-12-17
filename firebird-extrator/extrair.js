@@ -27,7 +27,7 @@ const XLSX = require("xlsx");
 // foto do terminal mandada por WhatsApp. Sobe quando o que o extrator
 // MANDA pra fora muda (colunas da planilha, fotografia de estoque) -
 // não a cada ajuste interno.
-const VERSAO = "3.0-beta.5 (catalogo, compras, estoque e estoque da rede)";
+const VERSAO = "3.0-beta.6 (catalogo, compras, estoque com categoria e estoque da rede)";
 
 console.log(`Extrator DrogaLink ${VERSAO}`);
 
@@ -92,9 +92,14 @@ const CONSULTA = `
 // ver. Por isso são duas consultas e não um ajuste naquela: mexer lá
 // encheria a vitrine de produto esgotado.
 //
-// Traz menos colunas de propósito: nome de laboratório e categoria não
-// entram em conta nenhuma de giro, e são o grosso dos bytes de 6.800
-// linhas saindo pela internet de uma farmácia.
+// Traz menos colunas de propósito: nome de laboratório não entra em
+// conta nenhuma de giro, e seria o grosso dos bytes de 6.800 linhas
+// saindo pela internet de uma farmácia.
+//
+// A categoria (o GRUPO do Farmax: PERFUMARIA, GENÉRICO...) entrou
+// depois, e por um motivo só: é ela que divide o valor do estoque na
+// tela do painel ("quanto tenho em perfumaria"). São uns 15 bytes por
+// produto - menos de 100 KB na extração inteira.
 //
 // FB_COLUNA_MINIMO e FB_COLUNA_VALIDADE ficam vazias por padrão. Nem
 // toda instalação do Farmax tem essas colunas, e pedir uma coluna que
@@ -119,9 +124,11 @@ const CONSULTA_ESTOQUE = `
         P.${sufixo("ESTOQUE")}          AS ESTOQUE,
         P.${sufixo("CUSTO_UNITARIO")}   AS CUSTO,
         P.${sufixo("PRECO_VENDA")}      AS PRECO,
+        G.DESCRICAO                     AS CATEGORIA,
         ${colunaOpcional(COLUNA_MINIMO, "MINIMO")},
         ${colunaOpcional(COLUNA_VALIDADE, "VALIDADE")}
     FROM PRODUTOS P
+    LEFT JOIN GRUPOS G ON G.CD_GRUPO = P.CD_GRUPO
     WHERE P.STATUS = 'A'
     ORDER BY P.CD_PRODUTO
 `;
@@ -234,7 +241,8 @@ async function enviarEstoque(linhas) {
         custo: l.CUSTO,
         preco: l.PRECO,
         minimo: l.MINIMO,
-        validade: comoData(l.VALIDADE)
+        validade: comoData(l.VALIDADE),
+        categoria: l.CATEGORIA ? String(l.CATEGORIA).trim() : null
     }));
 
     // Em pedaços porque o worker recusa envio grande demais - e porque
@@ -269,6 +277,7 @@ async function enviarEstoque(linhas) {
             const dados = await resposta.json().catch(() => ({}));
             enviados += dados.gravados || 0;
             movimentos += dados.movimentos || 0;
+            if (dados.aviso && i === 0) console.log("Estoque: " + dados.aviso);
 
         } catch (erroRede) {
             console.error("Estoque: não consegui falar com o worker:", erroRede.message);

@@ -2087,7 +2087,8 @@ async function tratarEstoqueEnviar(request, env, loja, db) {
             custo: numeroOuNulo(p.custo),
             preco: numeroOuNulo(p.preco),
             minimo: numeroOuNulo(p.minimo),
-            validade: /^\d{4}-\d{2}-\d{2}$/.test(String(p.validade || "")) ? String(p.validade) : null
+            validade: /^\d{4}-\d{2}-\d{2}$/.test(String(p.validade || "")) ? String(p.validade) : null,
+            categoria: String(p.categoria || "").replace(/\s+/g, " ").trim().toUpperCase().slice(0, 60) || null
         });
     }
 
@@ -2095,6 +2096,13 @@ async function tratarEstoqueEnviar(request, env, loja, db) {
 
     const agora = Date.now();
     let movimentos = 0;
+    let categorias = 0;
+
+    /* A categoria vai numa tabela à parte (schema-estoque-categoria.sql)
+       e só se o agente mandou. Uma farmácia em que o schema novo ainda
+       não foi colado perde a classificação, não a fotografia: o estoque
+       é o que importa, e ele já foi gravado quando isto roda. */
+    let semTabelaCategoria = false;
 
     for (const pedaco of emPedacos(limpos, 500)) {
         const eans = pedaco.map((p) => p.ean);
@@ -2159,9 +2167,171 @@ async function tratarEstoqueEnviar(request, env, loja, db) {
         }
 
         await db.batch(comandos);
+
+        const comCategoria = pedaco.filter((p) => p.categoria);
+        if (comCategoria.length && !semTabelaCategoria) {
+            try {
+                await db.batch(comCategoria.map((p) =>
+                    db.prepare(`INSERT INTO estoque_categoria (ean, categoria) VALUES (?, ?)
+                                ON CONFLICT (ean) DO UPDATE SET categoria = excluded.categoria`)
+                      .bind(p.ean, p.categoria)
+                ));
+                categorias += comCategoria.length;
+            } catch (erro) {
+                if (!/no such table:?\s*(main\.)?estoque_categoria/i.test(String(erro && erro.message))) throw erro;
+                semTabelaCategoria = true;
+            }
+        }
     }
 
-    return json({ ok: true, dia, gravados: limpos.length, movimentos });
+    return json({ ok: true, dia, gravados: limpos.length, movimentos, categorias,
+                  ...(semTabelaCategoria ? { aviso: "Cole o schema-estoque-categoria-colar.sql neste banco para guardar a categoria." } : {}) });
+}
+
+/* O retrato do estoque em dinheiro: quanto vale a preço de venda,
+   quanto custou, a margem que isso carrega e como se divide por
+   categoria. É a primeira tela do estoque no celular — a que o dono
+   abre para saber "quanto tenho na prateleira".
+
+   Duas decisões que mudam o número:
+
+   - só entra produto com estoque POSITIVO. Estoque negativo existe no
+     Farmax (venda antes da entrada da nota) e somá-lo abateria valor
+     de produtos que estão, de fato, na prateleira;
+   - a margem só usa produto que tem custo E preço. Somar o preço de
+     quem está sem custo faria a margem subir sozinha a cada cadastro
+     incompleto — e o dono acharia que está ganhando mais. Quantos
+     ficaram de fora vai na resposta, para a tela dizer. */
+async function resumirEstoque(db) {
+    const totais = await db.prepare(`SELECT
+            COUNT(*) AS produtos,
+            COALESCE(SUM(estoque), 0) AS unidades,
+            COALESCE(SUM(estoque * COALESCE(preco, 0)), 0) AS venda,
+            COALESCE(SUM(estoque * COALESCE(custo, 0)), 0) AS custo,
+            COALESCE(SUM(CASE WHEN custo > 0 AND preco > 0 THEN estoque * preco END), 0) AS venda_margem,
+            COALESCE(SUM(CASE WHEN custo > 0 AND preco > 0 THEN estoque * custo END), 0) AS custo_margem,
+            SUM(CASE WHEN custo IS NULL OR custo <= 0 THEN 1 ELSE 0 END) AS sem_custo,
+            MAX(visto_em) AS atualizado_em
+        FROM estoque_foto WHERE estoque > 0`).first();
+
+    const porCategoria = (comJoin) => db.prepare(`SELECT
+            ${comJoin ? "COALESCE(NULLIF(TRIM(c.categoria), ''), 'SEM CATEGORIA')" : "'SEM CATEGORIA'"} AS categoria,
+            COUNT(*) AS produtos,
+            COALESCE(SUM(f.estoque), 0) AS unidades,
+            COALESCE(SUM(f.estoque * COALESCE(f.preco, 0)), 0) AS venda,
+            COALESCE(SUM(f.estoque * COALESCE(f.custo, 0)), 0) AS custo
+        FROM estoque_foto f
+        ${comJoin ? "LEFT JOIN estoque_categoria c ON c.ean = f.ean" : ""}
+        WHERE f.estoque > 0
+        GROUP BY 1`).all();
+
+    let linhas;
+    try { linhas = await porCategoria(true); }
+    catch (erro) {
+        if (!/no such table:?\s*(main\.)?estoque_categoria/i.test(String(erro && erro.message))) throw erro;
+        linhas = await porCategoria(false);
+    }
+
+    return {
+        produtos: Number(totais?.produtos || 0),
+        unidades: Number(totais?.unidades || 0),
+        venda: Number(totais?.venda || 0),
+        custo: Number(totais?.custo || 0),
+        venda_margem: Number(totais?.venda_margem || 0),
+        custo_margem: Number(totais?.custo_margem || 0),
+        sem_custo: Number(totais?.sem_custo || 0),
+        atualizado_em: totais?.atualizado_em ?? null,
+        categorias: (linhas.results || []).map((c) => ({
+            categoria: c.categoria,
+            produtos: Number(c.produtos || 0),
+            unidades: Number(c.unidades || 0),
+            venda: Number(c.venda || 0),
+            custo: Number(c.custo || 0)
+        }))
+    };
+}
+
+/* Margem e percentuais saem daqui, e não da tela, para a loja e a rede
+   darem o mesmo número pela mesma conta. Somar margens de filiais daria
+   errado — é a margem do DINHEIRO somado. */
+function fecharResumoEstoque(r) {
+    const margem = r.venda_margem > 0 ? 1 - r.custo_margem / r.venda_margem : null;
+    const categorias = r.categorias
+        .map((c) => ({
+            ...c,
+            participacao: r.venda > 0 ? c.venda / r.venda : 0,
+            margem: c.venda > 0 && c.custo > 0 ? 1 - c.custo / c.venda : null
+        }))
+        .sort((a, b) => b.venda - a.venda || a.categoria.localeCompare(b.categoria));
+    return { ...r, margem, categorias };
+}
+
+async function tratarEstoqueResumo(request, env, loja, db) {
+    const r = await resumirEstoque(db);
+    return json({ ...fecharResumoEstoque(r), loja: loja ? { slug: loja.slug, nome: loja.nome } : null },
+                200, { "Cache-Control": "no-store" });
+}
+
+/* A mesma tela para a rede inteira, só para o master. Segue o molde de
+   /rede/pedidos: percorre as lojas, pula quem não tem banco próprio ou
+   divide banco com outra (somaria o mesmo estoque duas vezes) e diz na
+   resposta quem ficou de fora — total de rede calado sobre uma filial
+   faltando é número errado com cara de certo.
+
+   "produtos" na rede é a soma por filial: o mesmo EAN em três lojas
+   conta três vezes. É o que a pergunta "quantos itens tenho nas
+   prateleiras" quer dizer. */
+async function tratarRedeEstoque(request, env, dono) {
+    if (!dono) return json({ erro: "A visão da rede é exclusiva do master." }, 403);
+    const url = new URL(request.url);
+    const slug = texto(url.searchParams.get("filial"), 60);
+    const dados = await env.DB.prepare(`SELECT l.slug,l.nome,l.ativo,a.banco,
+        (SELECT slug FROM lojas WHERE ativo=1 ORDER BY criado_em LIMIT 1) AS primeira
+        FROM lojas l LEFT JOIN lojas_acesso a ON a.slug=l.slug ORDER BY l.criado_em,l.slug`).all();
+    const lojas = dados.results || [];
+    if (slug && !lojas.some((l) => l.slug === slug)) return json({ erro: "Filial não encontrada." }, 404);
+    const escolhidas = lojas.filter((l) => (slug ? l.slug === slug : l.ativo));
+
+    const soma = { produtos: 0, unidades: 0, venda: 0, custo: 0, venda_margem: 0, custo_margem: 0,
+                   sem_custo: 0, atualizado_em: null, categorias: [] };
+    const categorias = new Map();
+    const filiais = [], falhas = [];
+    const usados = new Set();
+
+    for (const l of escolhidas) {
+        try {
+            if (!l.banco && l.slug !== l.primeira) throw Error("Banco não cadastrado");
+            const db = bancoDaLoja(env, l);
+            if (usados.has(db)) throw Error("Banco compartilhado entre filiais");
+            usados.add(db);
+            const r = await resumirEstoque(db);
+            for (const k of ["produtos", "unidades", "venda", "custo", "venda_margem", "custo_margem", "sem_custo"]) soma[k] += r[k];
+            if (r.atualizado_em !== null && (soma.atualizado_em === null || r.atualizado_em < soma.atualizado_em)) {
+                /* A MAIS ANTIGA das filiais: o total da rede só está
+                   tão atualizado quanto a loja mais atrasada. */
+                soma.atualizado_em = r.atualizado_em;
+            }
+            for (const c of r.categorias) {
+                const t = categorias.get(c.categoria) || { categoria: c.categoria, produtos: 0, unidades: 0, venda: 0, custo: 0 };
+                t.produtos += c.produtos; t.unidades += c.unidades; t.venda += c.venda; t.custo += c.custo;
+                categorias.set(c.categoria, t);
+            }
+            const margem = r.venda_margem > 0 ? 1 - r.custo_margem / r.venda_margem : null;
+            filiais.push({ slug: l.slug, nome: l.nome, produtos: r.produtos, unidades: r.unidades,
+                           venda: r.venda, custo: r.custo, margem, atualizado_em: r.atualizado_em });
+        } catch (erro) {
+            falhas.push({ slug: l.slug, nome: l.nome });
+            console.error("rede-estoque", l.slug, erro.message);
+        }
+    }
+
+    soma.categorias = [...categorias.values()];
+    return json({
+        ...fecharResumoEstoque(soma),
+        filiais: filiais.sort((a, b) => b.venda - a.venda),
+        lojas: lojas.map(({ slug, nome, ativo }) => ({ slug, nome, ativo })),
+        falhas
+    }, 200, { "Cache-Control": "no-store" });
 }
 
 /* A tela de estoque: o que rompeu, o que vai romper, o que está parado.
@@ -5312,6 +5482,8 @@ export default {
                para alguém apontar para o estoque da concorrente. */
             if (request.method === "POST" && rota === "/estoque")         return await tratarEstoqueEnviar(request, env, loja, db);
             if (request.method === "GET"  && rota === "/estoque/analise") return await tratarEstoqueAnalise(request, env, loja, db);
+            if (request.method === "GET"  && rota === "/estoque/resumo")  return await tratarEstoqueResumo(request, env, loja, db);
+            if (request.method === "GET"  && rota === "/rede/estoque")    return await tratarRedeEstoque(request, env, porta.dono);
 
             /* Reativação. O agente de envio passa pelo MESMO portão do
                painel: ele entra com a senha daquela farmácia, e por isso

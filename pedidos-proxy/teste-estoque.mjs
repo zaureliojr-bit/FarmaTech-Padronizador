@@ -116,6 +116,11 @@ console.log("\n1. o schema-estoque.sql roda como o console do D1 manda");
 {
     const operacao = ler("schema-colar.sql") + "\n" + ler("schema-estoque-colar.sql");
 
+    /* A categoria vai só no A. O B faz o papel da filial em que o
+       schema novo ainda não foi colado — e é nela que se prova que o
+       estoque continua entrando e a tela continua abrindo. */
+    const categoria = ler("schema-estoque-categoria-colar.sql");
+
     /* O banco A é o principal E o de operação da primeira farmácia — é
        assim na produção: a loja que existia antes da plataforma ficou
        onde estava, e o cadastro de lojas nasceu ao lado dela. O B é uma
@@ -125,7 +130,7 @@ console.log("\n1. o schema-estoque.sql roda como o console do D1 manda");
     /* Achatado numa linha: é o que o console faz antes de enviar, e foi
        assim que um "--" já apagou um arquivo inteiro nesta sessão. */
     const achatado = (sql) => sql.replace(/\r?\n/g, " ");
-    for (const [nome, banco, sql] of [["loja A", bancoA, principal + "\n" + operacao],
+    for (const [nome, banco, sql] of [["loja A", bancoA, principal + "\n" + operacao + "\n" + categoria],
                                       ["loja B", bancoB, operacao]]) {
         try {
             banco.exec(achatado(sql));
@@ -141,7 +146,8 @@ console.log("\n1. o schema-estoque.sql roda como o console do D1 manda");
         colunas.includes("custo"), colunas.join(","));
 }
 
-const env = { DB: fingirD1(bancoA), DB_LOJA_B: fingirD1(bancoB), PAINEL_KEY: SENHA_WORKER };
+const SENHA_DONO = "chave-do-dono";
+const env = { DB: fingirD1(bancoA), DB_LOJA_B: fingirD1(bancoB), PAINEL_KEY: SENHA_WORKER, DONO_KEY: SENHA_DONO };
 
 /* `semSenha` é uma bandeira, e não `senha: undefined`, porque undefined
    cai no valor PADRÃO do parâmetro — a chamada mandaria a senha certa
@@ -348,6 +354,78 @@ console.log("\n9. o estoque de uma farmácia não vaza para a outra");
        tudo que foi gravado aqui. */
     const n = bancoB.prepare("SELECT COUNT(*) AS n FROM estoque_foto").get().n;
     conferir("o banco da outra farmácia continua vazio", n === 0, String(n));
+}
+
+/* ---- 10. o retrato em dinheiro ---------------------------------------- */
+console.log("\n10. o resumo do estoque: valor, custo, margem e categoria");
+{
+    bancoA.exec("DELETE FROM estoque_foto; DELETE FROM estoque_mov;");
+    const r0 = await pedir("/estoque", { metodo: "POST", corpo: { dia: diaMenos(0), produtos: [
+        { ean: "1001", descricao: "Perfume", estoque: 10, custo: 40, preco: 100, categoria: " perfumaria " },
+        { ean: "1002", descricao: "Hidratante", estoque: 5, custo: 10, preco: 20, categoria: "PERFUMARIA" },
+        { ean: "2001", descricao: "Dipirona", estoque: 20, custo: 2, preco: 5, categoria: "Genérico" },
+        { ean: "3001", descricao: "Sem custo", estoque: 4, preco: 25 },
+        { ean: "3002", descricao: "Negativo", estoque: -3, custo: 10, preco: 30, categoria: "GENÉRICO" },
+        { ean: "3003", descricao: "Zerado", estoque: 0, custo: 10, preco: 30, categoria: "GENÉRICO" }
+    ] } });
+    const e0 = await r0.json();
+    conferir("o envio conta as categorias gravadas", e0.categorias === 5, JSON.stringify(e0));
+
+    const r = await pedir("/estoque/resumo");
+    const d = await r.json();
+    conferir("responde 200", r.status === 200, String(r.status));
+    conferir("só conta produto com estoque positivo", d.produtos === 4, String(d.produtos));
+    conferir("unidades", d.unidades === 39, String(d.unidades));
+    /* 10×100 + 5×20 + 20×5 + 4×25 */
+    conferir("valor a preço de venda", d.venda === 1300, String(d.venda));
+    conferir("valor de custo", d.custo === 490, String(d.custo));
+    /* sem o item sem custo: 1 - 490/1200 */
+    const esperada = 1 - 490 / 1200;
+    conferir("a margem ignora quem não tem custo", Math.abs(d.margem - esperada) < 1e-9, String(d.margem));
+    conferir("e diz quantos ficaram sem custo", d.sem_custo === 1, String(d.sem_custo));
+
+    const nomes = d.categorias.map((c) => c.categoria);
+    conferir("categoria normalizada e ordenada por dinheiro",
+        nomes.join("|") === "PERFUMARIA|GENÉRICO|SEM CATEGORIA", nomes.join("|"));
+    const perf = d.categorias[0];
+    conferir("perfumaria soma os dois produtos", perf.venda === 1100 && perf.unidades === 15, JSON.stringify(perf));
+    const soma = d.categorias.reduce((t, c) => t + c.participacao, 0);
+    conferir("as participações fecham 100%", Math.abs(soma - 1) < 1e-9, String(soma));
+}
+
+/* ---- 11. a rede inteira, para o master -------------------------------- */
+console.log("\n11. a rede soma as filiais e diz quem faltou");
+{
+    /* A primeira loja já nasce do schema de lojas — é a do banco A. */
+    const primeira = bancoA.prepare("SELECT slug FROM lojas ORDER BY criado_em LIMIT 1").get();
+    bancoA.exec(`INSERT OR IGNORE INTO lojas (slug, nome, ativo, criado_em) VALUES ('loja-b', 'Loja B', 1, '9999-01-01');
+                 INSERT OR IGNORE INTO lojas (slug, nome, ativo, criado_em) VALUES ('loja-c', 'Loja C', 1, '9999-01-02');
+                 INSERT OR IGNORE INTO lojas_acesso (slug, banco) VALUES ('loja-b', 'DB_LOJA_B');`);
+
+    /* O B não tem a tabela de categoria: o estoque entra mesmo assim. */
+    const agora = Date.now();
+    bancoB.prepare(`INSERT INTO estoque_foto (ean, descricao, estoque, custo, preco, visto_em)
+                    VALUES ('1001', 'Perfume', 2, 40, 100, ?)`).run(agora);
+
+    const loja = await pedir("/rede/estoque");
+    conferir("a senha de uma farmácia não abre a rede", loja.status === 403, String(loja.status));
+
+    const r = await pedir("/rede/estoque", { senha: SENHA_DONO });
+    const d = await r.json();
+    conferir("responde 200 para o master", r.status === 200, String(r.status) + JSON.stringify(d));
+    conferir("soma o dinheiro das filiais", d.venda === 1500, String(d.venda));
+    conferir("lista cada filial", (d.filiais || []).map((f) => f.slug).sort().join(",") === [primeira.slug, "loja-b"].sort().join(","),
+        JSON.stringify(d.filiais));
+    conferir("a filial sem banco vai em falhas, não some calada",
+        (d.falhas || []).map((f) => f.slug).join(",") === "loja-c", JSON.stringify(d.falhas));
+    const sem = d.categorias.find((c) => c.categoria === "SEM CATEGORIA");
+    conferir("filial sem o schema novo cai em SEM CATEGORIA", sem && sem.venda === 300, JSON.stringify(sem));
+
+    const so = await (await pedir("/rede/estoque?filial=loja-b", { senha: SENHA_DONO })).json();
+    conferir("filtra uma filial só", so.venda === 200 && so.filiais.length === 1, JSON.stringify(so.filiais));
+
+    const nada = await pedir("/rede/estoque?filial=nao-existe", { senha: SENHA_DONO });
+    conferir("filial inexistente é 404", nada.status === 404, String(nada.status));
 }
 
 console.log(falhas === 0 ? "\nTudo certo.\n" : `\n${falhas} falha(s).\n`);
