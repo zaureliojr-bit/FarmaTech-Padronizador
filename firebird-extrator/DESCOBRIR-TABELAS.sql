@@ -96,6 +96,9 @@ SELECT TRIM(RDB$RELATION_NAME) AS TABELA,
    tabela da venda (o cabeçalho: data, total, filial) e outra para a dos
    itens dela (o detalhe: produto, quantidade, preço).
 
+   Vale também para a tabela de ENTREGA que sair no passo 6: rode de
+   novo com o nome dela.
+
    O nome vai em MAIÚSCULAS e entre aspas simples.
    --------------------------------------------------------------------- */
 
@@ -105,3 +108,48 @@ SELECT TRIM(RF.RDB$FIELD_NAME) AS COLUNA,
   JOIN RDB$FIELDS F ON F.RDB$FIELD_NAME = RF.RDB$FIELD_SOURCE
  WHERE RF.RDB$RELATION_NAME = 'NOME_DA_TABELA'
  ORDER BY RF.RDB$FIELD_POSITION;
+
+
+/* ---------------------------------------------------------------------
+   6. As tabelas que parecem ser de ENTREGA
+
+   É a aba Entregas do painel: as entregas lançadas no balcão do
+   Farmax (tele-entrega), com entregador, bairro, taxa e horário. Junta
+   com os pedidos do site, que o painel já tem, para a farmácia ver
+   todas as entregas do dia num lugar só.
+   --------------------------------------------------------------------- */
+
+SELECT TRIM(RDB$RELATION_NAME) AS TABELA
+  FROM RDB$RELATIONS
+ WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0
+   AND RDB$VIEW_BLR IS NULL
+   AND (
+        RDB$RELATION_NAME LIKE '%ENTREG%' OR
+        RDB$RELATION_NAME LIKE '%TELE%'   OR
+        RDB$RELATION_NAME LIKE '%MOTO%'   OR
+        RDB$RELATION_NAME LIKE '%DELIV%'  OR
+        RDB$RELATION_NAME LIKE '%ROTA%'   OR
+        RDB$RELATION_NAME LIKE '%FRETE%'
+       )
+ ORDER BY 1;
+
+
+/* ---------------------------------------------------------------------
+   7. Onde, em qualquer tabela, há colunas de entrega
+
+   Em muitos sistemas a entrega não tem tabela própria: é a própria
+   venda que ganha um "é entrega", o entregador e a taxa. Esta acha
+   essas colunas onde quer que estejam.
+   --------------------------------------------------------------------- */
+
+SELECT TRIM(RDB$RELATION_NAME) AS TABELA,
+       TRIM(RDB$FIELD_NAME)    AS COLUNA
+  FROM RDB$RELATION_FIELDS
+ WHERE RDB$FIELD_NAME LIKE '%ENTREG%'
+    OR RDB$FIELD_NAME LIKE '%MOTOBOY%'
+    OR RDB$FIELD_NAME LIKE '%TELE_ENT%'
+    OR RDB$FIELD_NAME LIKE '%TAXA%'
+    OR RDB$FIELD_NAME LIKE '%FRETE%'
+    OR RDB$FIELD_NAME LIKE '%DT_SAIDA%'
+    OR RDB$FIELD_NAME LIKE '%HORA_SAIDA%'
+ ORDER BY 1, 2;
