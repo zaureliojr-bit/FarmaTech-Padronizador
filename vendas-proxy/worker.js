@@ -44,7 +44,9 @@ async function sync(req,db){
  // A guarda SQL é avaliada dentro do batch transacional, inclusive em requisições concorrentes.
  const guard="NOT EXISTS (SELECT 1 FROM vendas_sincronizacoes WHERE extraido_em >= ?)";
  const statements=[
- db.prepare("DELETE FROM vendas_diarias WHERE dia BETWEEN ? AND ? AND "+guard+" AND NOT EXISTS (SELECT 1 FROM json_each(?) j WHERE json_extract(j.value,'$.f')=filial AND json_extract(j.value,'$.d')=dia AND json_extract(j.value,'$.c')=classe_id AND json_extract(j.value,'$.t')=tipo_venda AND json_extract(j.value,'$.x')=troca)").bind(p.inicio,p.fim,p.extraido_em,JSON.stringify(rows))
+ // NOT IN com subconsulta não correlacionada: o SQLite lê o JSON uma vez e consulta cada linha do
+ // período nesse resultado. O NOT EXISTS correlacionado anterior relia o JSON inteiro para cada linha.
+ db.prepare("DELETE FROM vendas_diarias WHERE dia BETWEEN ? AND ? AND "+guard+" AND (filial,dia,classe_id,tipo_venda,troca) NOT IN (SELECT json_extract(value,'$.f'),json_extract(value,'$.d'),json_extract(value,'$.c'),json_extract(value,'$.t'),json_extract(value,'$.x') FROM json_each(?))").bind(p.inicio,p.fim,p.extraido_em,JSON.stringify(rows))
  ];
  // Usa JSON por lote para evitar limite de parâmetros SQL e só escreve grupos alterados.
  for(let i=0;i<rows.length;i+=250){
@@ -93,7 +95,7 @@ async function syncCmv(req,db){
  if(filiais.size!==3)fail("Filiais incompletas");
  const hash=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(raw)),lote=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,"0")).join(""),now=new Date().toISOString();
  const guard="NOT EXISTS(SELECT 1 FROM cmv_lotes WHERE extraido_em>=?)";
- const statements=[db.prepare("DELETE FROM cmv_dias WHERE dia BETWEEN ? AND ? AND "+guard+" AND NOT EXISTS(SELECT 1 FROM json_each(?) j WHERE json_extract(j.value,'$.f')=filial AND json_extract(j.value,'$.d')=dia)").bind(p.inicio,p.fim,p.extraido_em,JSON.stringify(rows.map(({f,d})=>({f,d}))))];
+ const statements=[db.prepare("DELETE FROM cmv_dias WHERE dia BETWEEN ? AND ? AND "+guard+" AND (filial,dia) NOT IN (SELECT json_extract(value,'$.f'),json_extract(value,'$.d') FROM json_each(?))").bind(p.inicio,p.fim,p.extraido_em,JSON.stringify(rows.map(({f,d})=>({f,d}))))];
  for(let i=0;i<rows.length;i+=10)statements.push(db.prepare("INSERT INTO cmv_dias(filial,dia,dados,atualizado_em) SELECT json_extract(value,'$.f'),json_extract(value,'$.d'),json_extract(value,'$.j'),? FROM json_each(?) WHERE "+guard+" ON CONFLICT(filial,dia) DO UPDATE SET dados=excluded.dados,atualizado_em=excluded.atualizado_em WHERE dados<>excluded.dados").bind(now,JSON.stringify(rows.slice(i,i+10)),p.extraido_em));
  statements.push(db.prepare("INSERT INTO cmv_lotes(lote,inicio,fim,extraido_em,recebido_em) SELECT ?,?,?,?,? WHERE "+guard).bind(lote,p.inicio,p.fim,p.extraido_em,now,p.extraido_em));
  const result=await db.batch(statements),inserted=result.at(-1).meta.changes===1;
