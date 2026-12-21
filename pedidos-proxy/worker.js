@@ -633,6 +633,7 @@ async function limparTentativas(env, ip) {
 */
 
 const JANELA_PUBLICA_MS = 60 * 60 * 1000;
+const LIMITE_ACOMPANHAR_HORA = 600; // ~5 abas abertas atualizando a cada 30 s
 const LIMITE_PEDIDOS_HORA = 20;    // cliente de verdade faz 1 ou 2
 const LIMITE_BUSCAS_HORA = 120;    // a busca é deduplicada por visita no site
 
@@ -1978,6 +1979,8 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
        lugar que sabe que o pedido entrou mesmo. Fora da transação de
        propósito — um erro na contagem não pode desfazer a venda. */
     await registrarEtapa(db, "pedido", criadoEm);
+    await registrarEtapaPedido(db, ref, "novo", criadoEm);
+    await registrarRastreio(db, ref, corpo.acompanhar, criadoEm);
 
     /* De onde veio esta venda. Fora da transação pelo mesmo motivo: o
        pedido já entrou, e nenhuma estatística vale desfazê-lo. */
@@ -3113,11 +3116,11 @@ async function tratarRedePedidos(request, env, dono) {
             const resumo = await db.prepare(`SELECT COUNT(*) AS total,
                 COALESCE(SUM(CASE WHEN status='entregue' THEN total ELSE 0 END),0) AS vendas,
                 SUM(CASE WHEN status='entregue' THEN 1 ELSE 0 END) AS concluidos,
-                SUM(CASE WHEN status IN ('novo','separando','receita-ok') THEN 1 ELSE 0 END) AS abertos,
+                SUM(CASE WHEN status IN ('novo','separando','receita-ok','pronto','saiu') THEN 1 ELSE 0 END) AS abertos,
                 SUM(CASE WHEN status='cancelado' THEN 1 ELSE 0 END) AS cancelados
                 FROM pedidos WHERE criado_em >= ?1`).bind(desde).first();
             const filtros=["criado_em >= ?1"], args=[desde];
-            if (status === "abertos") filtros.push("status IN ('novo','separando','receita-ok')");
+            if (status === "abertos") filtros.push("status IN ('novo','separando','receita-ok','pronto','saiu')");
             else if (status !== "todos") { args.push(status); filtros.push("status = ?"+args.length); }
             if (cursor) {
                 args.push(cursor.t);
@@ -3158,13 +3161,13 @@ async function tratarHistoricoPedidos(request, env, loja, db) {
 
 async function tratarFila(request, env, loja, db) {
 
-    const ABERTOS = ["novo", "separando", "receita-ok"];
+    const ABERTOS = ["novo", "separando", "receita-ok", "pronto", "saiu"];
 
     const pedidos = await db.prepare(
         `SELECT ref, criado_em, cliente, telefone, entrega, endereco,
                 pagamento, subtotal, frete, total, tem_receita, status
            FROM pedidos
-          WHERE status IN ('novo','separando','receita-ok')
+          WHERE status IN ('novo','separando','receita-ok','pronto','saiu')
           ORDER BY criado_em ASC
           LIMIT 60`
     ).all();
@@ -3196,10 +3199,12 @@ async function tratarFila(request, env, loja, db) {
        por quê — o caminho mais curto para alguém "corrigir" o valor no
        balcão e cobrar o preço cheio de um cliente que tinha desconto. */
     const cupons = await cuponsPorRef(db, refs);
+    const etapas = await etapasPorRef(db, refs);
 
     return json({
         pedidos: lista.map(p => ({
             ...p,
+            etapas: etapas.get(p.ref) || {},
             itens: porRef.get(p.ref) || [],
             cupom: cupons.get(p.ref)?.codigo || null,
             desconto: cupons.get(p.ref)?.desconto || 0
@@ -5138,7 +5143,7 @@ async function tratarStatus(request, env, loja, db) {
 
     const { ref, status } = await request.json().catch(() => ({}));
 
-    const permitidos = ["novo", "separando", "receita-ok", "entregue", "cancelado"];
+    const permitidos = ["novo", "separando", "receita-ok", "pronto", "saiu", "entregue", "cancelado"];
 
     if (!ref || !permitidos.includes(status)) {
         return json({ erro: "Informe 'ref' e um 'status' válido." }, 400);
@@ -5149,8 +5154,23 @@ async function tratarStatus(request, env, loja, db) {
     /* De quem é este pedido: preciso saber ANTES de mudar o status,
        porque o resumo do cliente vai ser refeito a partir dele. */
     const dono = await db.prepare(
-        `SELECT telefone FROM pedidos WHERE ref = ?1`
+        `SELECT telefone, status, tem_receita, entrega FROM pedidos WHERE ref = ?1`
     ).bind(codigo).first();
+
+    /* A receita trava o pedido no servidor, e não só na tela: pedido
+       com receita não fica pronto, não sai e não é concluído antes de
+       alguém marcar que conferiu. Duas telas (o painel e o balcão)
+       mexem no mesmo pedido — a regra não pode depender de as duas
+       lembrarem dela. */
+    if (dono && dono.tem_receita && ["novo", "separando"].includes(dono.status)
+        && ["pronto", "saiu", "entregue"].includes(status)) {
+        return json({ erro: "Confira a receita antes de seguir com este pedido." }, 409);
+    }
+    /* "Saiu para entrega" só existe para entrega. Na retirada, a etapa
+       depois de "pronto" é o cliente buscar — que é concluir. */
+    if (dono && status === "saiu" && dono.entrega !== "Entrega") {
+        return json({ erro: "Pedido de retirada não sai para entrega." }, 409);
+    }
 
     const comandos = [
         db.prepare(`UPDATE pedidos SET status = ?2 WHERE ref = ?1`).bind(codigo, status)
@@ -5211,8 +5231,115 @@ async function tratarStatus(request, env, loja, db) {
         alterados = r.meta?.changes ?? 0;
     }
 
+    if (alterados) await registrarEtapaPedido(db, codigo, status, Date.now());
+
     return json({ sucesso: true, alterados });
 
+}
+
+/* ========================= ACOMPANHAMENTO =========================
+
+   As duas tabelas do schema-acompanhamento.sql. Tudo aqui tolera a
+   farmácia em que ele ainda não foi colado: o pedido é o que importa,
+   e ele já entrou (ou já mudou de status) quando isto roda. */
+
+const faltaTabelaAcompanhamento = (erro) =>
+    /no such table:?\s*(main\.)?pedido_(etapas|rastreio)/i.test(String(erro && erro.message));
+
+async function registrarEtapaPedido(db, ref, status, em) {
+    try {
+        await db.prepare(`INSERT INTO pedido_etapas (ref, status, em) VALUES (?1, ?2, ?3)
+                          ON CONFLICT (ref, status) DO UPDATE SET em = excluded.em`)
+            .bind(ref, status, em).run();
+    } catch (erro) {
+        if (!faltaTabelaAcompanhamento(erro)) console.error("etapa do pedido:", erro.message);
+    }
+}
+
+/* O código vem do navegador de quem comprou, porque o link vai DENTRO
+   da mensagem do WhatsApp — que abre antes de esta resposta voltar.
+   Aceito só se for longo e aleatório o bastante para não se adivinhar;
+   um código repetido (de outro pedido) é ignorado, nunca sobrescrito. */
+const CODIGO_RASTREIO = /^[A-Za-z0-9_-]{20,64}$/;
+
+async function registrarRastreio(db, ref, codigo, em) {
+    const c = String(codigo || "");
+    if (!CODIGO_RASTREIO.test(c)) return;
+    try {
+        await db.prepare(`INSERT OR IGNORE INTO pedido_rastreio (codigo, ref, criado_em) VALUES (?1, ?2, ?3)`)
+            .bind(c, ref, em).run();
+    } catch (erro) {
+        if (!faltaTabelaAcompanhamento(erro)) console.error("rastreio do pedido:", erro.message);
+    }
+}
+
+async function etapasPorRef(db, refs) {
+    const mapa = new Map();
+    if (!refs.length) return mapa;
+    try {
+        const marcas = refs.map((_, i) => `?${i + 1}`).join(",");
+        const r = await db.prepare(`SELECT ref, status, em FROM pedido_etapas WHERE ref IN (${marcas})`)
+            .bind(...refs).all();
+        for (const e of (r.results || [])) {
+            if (!mapa.has(e.ref)) mapa.set(e.ref, {});
+            mapa.get(e.ref)[e.status] = e.em;
+        }
+    } catch (erro) {
+        if (!faltaTabelaAcompanhamento(erro)) throw erro;
+    }
+    return mapa;
+}
+
+/* A página "Acompanhe seu pedido". Pública, achada só pelo código.
+
+   O que NÃO vai na resposta é tão importante quanto o que vai: nome,
+   telefone, endereço e forma de pagamento ficam de fora. Um link
+   encaminhado num grupo de família não pode virar o endereço de alguém
+   exposto. Vão as etapas, os itens e o total — o que o cliente quer
+   conferir — e o contato da farmácia. */
+async function tratarAcompanhar(request, env, loja, db) {
+    const codigo = String(new URL(request.url).searchParams.get("c") || "");
+    const naoAchei = () => json({ erro: "Pedido não encontrado. Confira o link que veio na conversa." }, 404,
+                                { "Cache-Control": "no-store" });
+    if (!CODIGO_RASTREIO.test(codigo)) return naoAchei();
+
+    let achado;
+    try {
+        achado = await db.prepare(`SELECT ref FROM pedido_rastreio WHERE codigo = ?1`).bind(codigo).first();
+    } catch (erro) {
+        if (faltaTabelaAcompanhamento(erro)) return naoAchei();
+        throw erro;
+    }
+    if (!achado) return naoAchei();
+
+    const p = await db.prepare(`SELECT ref, criado_em, entrega, total, tem_receita, status
+                                  FROM pedidos WHERE ref = ?1`).bind(achado.ref).first();
+    if (!p) return naoAchei();
+
+    const itens = await db.prepare(`SELECT descricao, qtd FROM pedido_itens WHERE ref = ?1 ORDER BY id`)
+        .bind(p.ref).all();
+    const etapas = (await etapasPorRef(db, [p.ref])).get(p.ref) || {};
+    if (!etapas.novo) etapas.novo = p.criado_em;
+
+    let farmacia = null;
+    if (loja && loja.slug) {
+        try {
+            farmacia = await env.DB.prepare(`SELECT nome, whatsapp, telefone FROM lojas WHERE slug = ?1`)
+                .bind(loja.slug).first();
+        } catch { farmacia = null; }
+    }
+
+    return json({
+        ref: p.ref,
+        status: p.status,
+        entrega: p.entrega === "Entrega" ? "Entrega" : "Retirada",
+        tem_receita: !!p.tem_receita,
+        total: p.total,
+        criado_em: p.criado_em,
+        etapas,
+        itens: (itens.results || []).map((i) => ({ descricao: i.descricao, qtd: i.qtd })),
+        farmacia: farmacia ? { nome: farmacia.nome, whatsapp: farmacia.whatsapp || farmacia.telefone || null } : null
+    }, 200, { "Cache-Control": "no-store" });
 }
 
 export default {
@@ -5239,6 +5366,21 @@ export default {
                 const alvo = await lojaPublicaDaURL(request, env);
                 if (alvo.recusa) return alvo.recusa;
                 return await tratarNovoPedido(request, env, alvo.db, alvo.loja, true);
+            }
+
+            /* Público, achado pelo código aleatório do link. Com teto por
+               acesso: a página se atualiza sozinha a cada 30 s, então o
+               teto é largo — ele existe para quem tenta adivinhar código,
+               não para quem está esperando o motoboy. */
+            if (request.method === "GET" && rota === "/acompanhar") {
+                const cheio = await barrarRotaPublica(
+                    env, request, "acompanhar", LIMITE_ACOMPANHAR_HORA,
+                    "Muitas consultas deste acesso. Espere alguns minutos e recarregue."
+                );
+                if (cheio) return cheio;
+                const alvo = await lojaPublicaDaURL(request, env);
+                if (alvo.recusa) return alvo.recusa;
+                return await tratarAcompanhar(request, env, alvo.loja, alvo.db);
             }
 
             if (request.method === "POST" && rota === "/pedidos") {
