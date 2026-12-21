@@ -40,6 +40,7 @@ import { DatabaseSync } from "node:sqlite";
 const GRUPOS = {
     principal: ["schema-lojas.sql", "schema-acesso.sql", "schema-visual.sql"],
     operacao: ["schema.sql", "schema-estoque.sql", "schema-estoque-categoria.sql",
+               "schema-acompanhamento.sql",
                "schema-reativacao.sql",
                "schema-cupons.sql", "schema-funil.sql",
                "schema-campanhas.sql", "schema-promo-quantidade.sql",
