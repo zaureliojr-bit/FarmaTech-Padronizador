@@ -32,7 +32,7 @@ const CORS_HEADERS = {
        interceptação não faz preflight) e o de worker chama o handler
        direto. O teste-duas-lojas.mjs agora confere esta lista contra os
        cabeçalhos que o worker lê, lendo o próprio arquivo. */
-    "Access-Control-Allow-Headers": "Content-Type, X-Painel-Key, X-Painel-Loja",
+    "Access-Control-Allow-Headers": "Content-Type, X-Painel-Key, X-Painel-Loja, X-Painel-Email",
     "Access-Control-Expose-Headers": "Retry-After",
     "Access-Control-Max-Age": "86400"
 };
@@ -348,6 +348,49 @@ async function lojaDeQuemPede(request, env) {
 
 }
 
+/* Entrar pelo e-mail do perfil da loja, em vez do apelido.
+
+   O e-mail vem no cabeçalho X-Painel-Email e só identifica a farmácia;
+   quem prova é a senha, conferida logo depois com o hash DELA — igual
+   ao apelido. Duas lojas com o mesmo e-mail (o mesmo dono cuidando de
+   duas) é caso real: vale a primeira cuja senha bate. E-mail que não
+   existe cai no mesmo 401 de senha errada, para a tela de login não
+   virar um jeito de descobrir quais e-mails estão cadastrados.
+
+   Devolve null quando não veio e-mail — aí vale o caminho de sempre. */
+async function lojaPeloEmail(request, env) {
+
+    const email = String(request.headers.get("X-Painel-Email") || "").trim().toLowerCase().slice(0, 120);
+    if (!email) return null;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return NINGUEM;
+
+    let candidatas = [];
+    try {
+        const r = await env.DB.prepare(
+            `SELECT l.slug, l.nome, a.hash, a.sal, a.banco, a.prefixo_r2,
+                    (SELECT slug FROM lojas WHERE ativo = 1 ORDER BY criado_em LIMIT 1) AS primeira
+               FROM lojas l LEFT JOIN lojas_acesso a ON a.slug = l.slug
+              WHERE l.ativo = 1 AND LOWER(TRIM(l.email)) = ?1
+              ORDER BY l.criado_em`
+        ).bind(email).all();
+        candidatas = r.results || [];
+    } catch (erro) {
+        console.error("lojaPeloEmail:", erro);
+    }
+
+    for (const loja of candidatas) {
+        if (await senhaDaLojaConfere(request, env, loja)) return loja;
+    }
+
+    return NINGUEM;
+
+}
+
+/* "Veio e-mail, mas não achei loja com ele e esta senha": não pode
+   cair na loja padrão (a principal), senão a senha da principal abriria
+   o painel dela para quem digitou qualquer e-mail. */
+const NINGUEM = { slug: "__ninguem__", nome: "", hash: "x", sal: "x", banco: null, prefixo_r2: null, primeira: "" };
+
 /* A loja de uma rota PÚBLICA.
 
    Aqui a loja vem mesmo de parâmetro — e pode. Rota pública não lê dado
@@ -450,14 +493,14 @@ async function lojaPublicaDaURL(request, env) {
    relatórios, estoque, reativação, catálogo, promoção de preço e a
    marca dela. Preço e marca são da farmácia — quem decide quanto vender
    e com que cara é ela. */
+/* Banner e encarte saíram desta lista em 29/12/2026: cada farmácia
+   passou a montar a PRÓPRIA vitrine (o site mostra os banners e o
+   encarte da unidade que atende o cliente, não mais os da principal).
+   O envio de arquivo saiu junto, porque é ele que sobe a arte das duas
+   telas. Cupom e campanha continuam com quem administra. */
 const SO_DO_DONO = [
     /^\/cupons(\/|$)/,
-    /^\/banners(\/|$)/,
-    /^\/encartes(\/|$)/,
-    /^\/campanhas(\/|$)/,
-    /* O envio de arquivo serve banner e encarte: liberado para a loja,
-       ele seria a porta dos fundos das duas telas. */
-    /^\/arquivos$/
+    /^\/campanhas(\/|$)/
 ];
 
 function soDonoPodeMexer(rota) {
@@ -728,9 +771,11 @@ async function barrarSeNaoPuder(request, env) {
     /* O limite de tentativas continua por IP, e só por IP. Se fosse por
        (IP, loja), quem ataca ganharia cinco tentativas novas a cada loja
        que escolhesse: com 30 farmácias, 150 tentativas em vez de 5. */
-    const loja = await lojaDeQuemPede(request, env);
+    const loja = request.headers.get("X-Painel-Loja")
+        ? await lojaDeQuemPede(request, env)
+        : (await lojaPeloEmail(request, env)) || await lojaDeQuemPede(request, env);
 
-    if (!loja || !(await senhaDaLojaConfere(request, env, loja))) {
+    if (!loja || loja === NINGUEM || !(await senhaDaLojaConfere(request, env, loja))) {
         await registrarErro(env, ip, linha);
         await varrerDeVezEmQuando(env);
         /* Mesma resposta para senha errada e para loja que não existe:
@@ -3780,7 +3825,9 @@ async function tratarLojaPublica(request, env) {
         ? CATALOGO_BASE + "produtos.json"
         : `${CATALOGO_BASE}produtos-${loja.slug}.json`;
 
-    return json({ loja, horario, visual: visual || null, catalogo }, 200, {
+    const vagas = await vagasDaLoja(env.DB, loja.slug).catch(() => ({ whatsapp: "", vagas: [] }));
+
+    return json({ loja, horario, visual: visual || null, catalogo, vagas }, 200, {
         "Cache-Control": "public, max-age=300"
     });
 
@@ -3961,6 +4008,41 @@ function comandoPix(db, slug, chave) {
         : db.prepare(`DELETE FROM lojas_pix WHERE slug = ?1`).bind(slug);
 }
 
+/* Trabalhe conosco, loja a loja: o WhatsApp que recebe currículo e as
+   vagas abertas daquela farmácia. Tabela própria (schema-vagas.sql),
+   criada sozinha na primeira gravação, como a do Pix — e lida com
+   tolerância: farmácia sem linha aqui manda o candidato para o
+   WhatsApp de atendimento, que é o que o site fazia antes. */
+async function garantirTabelaVagas(db) {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS lojas_vagas (
+        slug TEXT PRIMARY KEY, whatsapp TEXT, vagas TEXT
+    )`).run();
+}
+
+/* Uma vaga por linha, sem repetir, no máximo 20 de 60 caracteres. */
+function limparVagas(valor) {
+    const lista = (Array.isArray(valor) ? valor : String(valor ?? "").split(/\r?\n/))
+        .map((v) => texto(v, 60)).filter(Boolean);
+    return [...new Set(lista)].slice(0, 20);
+}
+
+async function vagasDaLoja(db, slug) {
+    try {
+        const linha = await db.prepare(`SELECT whatsapp, vagas FROM lojas_vagas WHERE slug = ?1`).bind(slug).first();
+        if (!linha) return { whatsapp: "", vagas: [] };
+        return { whatsapp: soDigitos(linha.whatsapp), vagas: limparVagas(linha.vagas) };
+    } catch (erro) {
+        if (!/no such table:?\s*(main\.)?lojas_vagas/i.test(String(erro && erro.message))) throw erro;
+        return { whatsapp: "", vagas: [] };
+    }
+}
+
+function comandoVagas(db, slug, whatsapp, vagas) {
+    return db.prepare(`INSERT INTO lojas_vagas (slug, whatsapp, vagas) VALUES (?1, ?2, ?3)
+        ON CONFLICT(slug) DO UPDATE SET whatsapp = excluded.whatsapp, vagas = excluded.vagas`)
+        .bind(slug, whatsapp, vagas.join("\n"));
+}
+
 async function pixDoPedido(env, loja, pagamento) {
     if (!loja?.slug || pagamento !== "Pix") return null;
     try {
@@ -4058,6 +4140,13 @@ async function tratarCriarLoja(request, env, dono) {
     }
 
     if (corpo.chavePix !== undefined) comandos.push(comandoPix(env.DB, slug, corpo.chavePix));
+
+    const whatsVagas = soDigitos(corpo.whatsappVagas);
+    const vagasNovas = limparVagas(corpo.vagas);
+    if (whatsVagas || vagasNovas.length) {
+        await garantirTabelaVagas(env.DB);
+        comandos.push(comandoVagas(env.DB, slug, whatsVagas, vagasNovas));
+    }
 
     comandos.push(
         env.DB.prepare(
@@ -4433,7 +4522,9 @@ async function tratarLerFilial(request, env, dono, slug) {
 
     await garantirTabelaPix(env.DB);
     const pix = await env.DB.prepare(`SELECT chave FROM lojas_pix WHERE slug = ?1`).bind(slug).first();
-    return json({ loja: { ...loja, chave_pix: pix?.chave || "" }, horario: horario.results || [] });
+    const vagas = await vagasDaLoja(env.DB, slug);
+    return json({ loja: { ...loja, chave_pix: pix?.chave || "", whatsapp_vagas: vagas.whatsapp, vagas: vagas.vagas },
+                  horario: horario.results || [] });
 
 }
 
@@ -4473,7 +4564,19 @@ async function tratarEditarFilial(request, env, dono, slug) {
 
     const horarioNovo = Array.isArray(corpo.horario) ? corpo.horario : null;
 
-    if (!colunas.length && !horarioNovo && corpo.chavePix === undefined) {
+    const mexeVagas = corpo.whatsappVagas !== undefined || corpo.vagas !== undefined;
+    let vagasNovas = null;
+    if (mexeVagas) {
+        const atuais = await vagasDaLoja(env.DB, slug);
+        const whats = corpo.whatsappVagas !== undefined ? soDigitos(corpo.whatsappVagas) : atuais.whatsapp;
+        if (whats && (whats.length < 10 || whats.length > 13)) {
+            return json({ erro: "Confira o WhatsApp de vagas, com DDD." }, 400);
+        }
+        vagasNovas = { whatsapp: whats, vagas: corpo.vagas !== undefined ? limparVagas(corpo.vagas) : atuais.vagas };
+        await garantirTabelaVagas(env.DB);
+    }
+
+    if (!colunas.length && !horarioNovo && corpo.chavePix === undefined && !mexeVagas) {
         return json({ erro: "Nada para alterar." }, 400);
     }
 
@@ -4492,6 +4595,7 @@ async function tratarEditarFilial(request, env, dono, slug) {
     }
 
     if (corpo.chavePix !== undefined) comandos.push(comandoPix(env.DB, slug, corpo.chavePix));
+    if (vagasNovas) comandos.push(comandoVagas(env.DB, slug, vagasNovas.whatsapp, vagasNovas.vagas));
 
     /* O horário vem inteiro ou não vem. Alterar um dia só exigiria saber
        quais vieram e quais não, e "segunda sumiu porque a tela não a
@@ -4611,8 +4715,10 @@ async function tratarApagarFilial(request, env, dono, slug) {
        cadastro apagado deixaria a filial fora da lista e a senha dela
        ainda valendo. */
     await garantirTabelaPix(env.DB);
+    await garantirTabelaVagas(env.DB);
     await env.DB.batch([
         env.DB.prepare(`DELETE FROM lojas_pix WHERE slug = ?1`).bind(slug),
+        env.DB.prepare(`DELETE FROM lojas_vagas WHERE slug = ?1`).bind(slug),
         env.DB.prepare(`DELETE FROM lojas_horario WHERE slug = ?1`).bind(slug),
         env.DB.prepare(`DELETE FROM lojas_visual  WHERE slug = ?1`).bind(slug),
         env.DB.prepare(`DELETE FROM lojas_acesso  WHERE slug = ?1`).bind(slug),

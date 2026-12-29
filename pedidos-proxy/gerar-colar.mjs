@@ -38,7 +38,7 @@ import { DatabaseSync } from "node:sqlite";
    Dentro de cada grupo, a ordem é a de rodar: o de lojas cria as tabelas
    que o de acesso pressupõe. */
 const GRUPOS = {
-    principal: ["schema-lojas.sql", "schema-acesso.sql", "schema-visual.sql"],
+    principal: ["schema-lojas.sql", "schema-acesso.sql", "schema-visual.sql", "schema-vagas.sql"],
     operacao: ["schema.sql", "schema-estoque.sql", "schema-estoque-categoria.sql",
                "schema-acompanhamento.sql",
                "schema-reativacao.sql",
