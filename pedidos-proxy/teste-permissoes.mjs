@@ -109,28 +109,19 @@ function pedir(caminho, { metodo = "GET", corpo, chave } = {}) {
 const comoLoja = (caminho, opcoes = {}) => pedir(caminho, { ...opcoes, chave: SENHA_DA_LOJA });
 const comoDono = (caminho, opcoes = {}) => pedir(caminho, { ...opcoes, chave: CHAVE_DONO });
 
-/* As quatro telas, com uma leitura e uma escrita de cada: a trava tem de
+/* As duas telas do dono (cupom e marketing), com uma leitura e uma escrita de cada: a trava tem de
    pegar os dois lados. Ler a lista de cupons já entrega quais promoções
    a loja tem no ar. */
 const TELAS_DO_DONO = [
     ["Cupons — ler",      "/cupons",              "GET"],
     ["Cupons — criar",    "/cupons",              "POST", { codigo: "TESTE", tipo: "valor", valor: 10 }],
     ["Cupons — desligar", "/cupons/excluir",      "POST", { codigo: "TESTE" }],
-    ["Banners — ler",     "/banners/todos",       "GET"],
-    ["Banners — salvar",  "/banners",             "POST", { titulo: "X" }],
-    ["Banners — excluir", "/banners/excluir",     "POST", { id: 1 }],
-    ["Encarte — ler",     "/encartes",            "GET"],
-    ["Encarte — salvar",  "/encartes",            "POST", { titulo: "Outubro" }],
-    ["Encarte — excluir", "/encartes/excluir",    "POST", { id: 1 }],
     ["Marketing — ler",   "/campanhas",           "GET"],
     ["Marketing — criar", "/campanhas",           "POST", { nome: "Instagram", canal: "instagram" }],
-    ["Marketing — tirar", "/campanhas/excluir",   "POST", { id: "instagram" }],
-    /* O envio de arquivo serve banner e encarte: aberto para a loja,
-       ele seria a porta dos fundos das duas telas. */
-    ["Arquivo — enviar",  "/arquivos?pasta=banner", "POST", { nada: 1 }]
+    ["Marketing — tirar", "/campanhas/excluir",   "POST", { id: "instagram" }]
 ];
 
-/* ---- 1. a loja não alcança as quatro telas --------------------------- */
+/* ---- 1. a loja não alcança as telas do dono -------------------------- */
 console.log("\n1. entrando com a senha da loja");
 {
     for (const [nome, caminho, metodo, corpo] of TELAS_DO_DONO) {
@@ -174,7 +165,15 @@ console.log("\n3. a farmácia continua operando");
         ["Oferta de quantidade", "/promocoes/quantidade", "POST",
             { codigo: "1", tipo: "pacote", quantidade: 3, preco: 10 }],
         ["Estoque",            "/estoque/analise",       "GET"],
-        ["Reativação",         "/reativacao/proximos",   "GET"]
+        ["Reativação",         "/reativacao/proximos",   "GET"],
+        /* Desde 29/12/2026 cada farmácia monta a própria vitrine. */
+        ["Banners — ler",      "/banners/todos",         "GET"],
+        ["Banners — salvar",   "/banners",               "POST", { titulo: "X" }],
+        ["Banners — excluir",  "/banners/excluir",       "POST", { id: 1 }],
+        ["Encarte — ler",      "/encartes",              "GET"],
+        ["Encarte — salvar",   "/encartes",              "POST", { titulo: "Outubro" }],
+        ["Encarte — excluir",  "/encartes/excluir",      "POST", { id: 1 }],
+        ["Arquivo — enviar",   "/arquivos?pasta=banner", "POST", { nada: 1 }]
     ];
 
     for (const [nome, caminho, metodo, corpo] of DO_BALCAO) {
@@ -227,8 +226,8 @@ console.log("\n6. a trava pega o caminho, não a palavra");
     const VARIACOES = [
         "/cupons/",
         "/campanhas/excluir",
-        "/encartes/excluir",
-        "/banners/imagem"
+        "/cupons/excluir",
+        "/campanhas/apagar"
     ];
 
     for (const caminho of VARIACOES) {
