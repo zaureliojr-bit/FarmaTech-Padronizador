@@ -1787,6 +1787,12 @@ async function tratarApagarCampanha(request, db) {
 
 }
 
+/* O número do navegador quando ele bate com a conta do servidor; a conta,
+   quando não bate. Ver tratarNovoPedido. */
+function bateComAConta(informado, calculado) {
+    return Number.isFinite(informado) && Math.abs(informado - calculado) <= 0.05 ? informado : calculado;
+}
+
 async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
 
     const corpo = await request.json().catch(() => null);
@@ -1805,7 +1811,19 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
     const criadoEm = Date.now();
     const cliente = texto(corpo.cliente) || "(sem nome)";
     const endereco = texto(corpo.endereco, 300);
-    const subtotal = numero(corpo.subtotal);
+    /* O subtotal é a soma das LINHAS, e não o número que veio escrito.
+
+       Antes este valor era aceito como chegava, e o total também: um
+       pedido de uma fralda de R$ 68,99 podia chegar ao balcão — e à
+       tela do Pix — custando R$ 1,00. O que vale agora é a conta feita
+       aqui. O número do navegador só fica quando bate com ela (até 5
+       centavos, a diferença de arredondamento das ofertas "3 por R$ 10"),
+       para o pedido honesto sair exatamente como o cliente viu. */
+    const somaDasLinhas = Number(itens.reduce((soma, item) => {
+        const qtd = Math.max(1, Math.round(numero(item && item.qtd) || 1));
+        return soma + Number((qtd * numero(item && item.preco)).toFixed(2));
+    }, 0).toFixed(2));
+    const subtotal = bateComAConta(numero(corpo.subtotal), somaDasLinhas);
     const frete = numero(corpo.frete);
 
     /* O cupom é revalidado AQUI, do zero.
@@ -1823,6 +1841,7 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
     /* O banco onde o cupom mora: o desta unidade, ou o da principal
        quando é cupom da rede (ver avaliarCupomNaRede). */
     let dbDoCupom = db;
+    let motivoDoCupom = "";
 
     if (limparCupom(corpo.cupom)) {
 
@@ -1838,6 +1857,7 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
            desconto, e a resposta diz por quê — a tela avisa antes de
            abrir o WhatsApp. */
         if (avaliado.valido) cupom = avaliado;
+        else motivoDoCupom = avaliado.motivo || "O cupom não vale para este pedido.";
 
     }
 
@@ -1846,9 +1866,8 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
     /* O total é RECALCULADO quando há cupom, em vez de aceito como veio.
        É o que fecha o laço: de nada adianta validar o cupom e depois
        gravar o total que o navegador mandou. */
-    const total = cupom
-        ? Number(Math.max(subtotal + frete - desconto, 0).toFixed(2))
-        : numero(corpo.total);
+    const calculado = Number(Math.max(subtotal + frete - desconto, 0).toFixed(2));
+    const total = cupom ? calculado : bateComAConta(numero(corpo.total), calculado);
 
     // Prévia de Pix: calcula sem gravar pedido, cliente ou consumo de cupom.
     if (somentePix) {
@@ -2039,6 +2058,10 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
         cupom: cupom ? cupom.codigo : null,
         desconto,
         total,
+        /* O porquê do cupom recusado, para o site avisar o cliente de
+           que o total mudou. Fora no reenvio do mesmo pedido: ali o
+           "você já usou" é o uso DESTE pedido, e o desconto já vale. */
+        ...(motivoDoCupom && !jaExiste ? { cupom_recusado: motivoDoCupom } : {}),
         ...(pix ? { pix } : {})
     }, 200, { "Cache-Control": "no-store" });
 
@@ -3204,6 +3227,81 @@ async function tratarHistoricoPedidos(request, env, loja, db) {
     return json({ pedidos: lista.results || [], pagina: atual, limite, total: quantidade }, 200, { "Cache-Control": "no-store" });
 }
 
+/* Itens vendidos por um preço que não se explica.
+
+   O pedido vem do navegador, e o navegador pode ser mexido. Aqui cada
+   item da fila é comparado com o preço do SISTEMA da farmácia, que o
+   extrator de estoque grava em estoque_foto. O catálogo do site não
+   entra: tem 2,6 MB e ler ele a cada pedido custaria mais que o pedido.
+
+   A régua é folgada de propósito. O estoque_foto guarda o preço cheio,
+   não o de oferta, e as ofertas do sistema não estão neste banco. Então
+   só vai para conferência o item abaixo da METADE do preço do sistema
+   e abaixo das promoções do painel (promoções e "leve/pague", "3 por").
+   Pega o pedido de R$ 0,01 sem transformar toda oferta em alarme, que
+   é o jeito mais rápido de a atendente parar de olhar o aviso.
+
+   Produto que o sistema não conhece, ou farmácia sem extrator, não é
+   marcado: sem preço de referência, não há o que acusar.
+
+   Calculado na leitura, e não gravado no pedido: não muda a tabela, e
+   um preço corrigido no sistema corrige o aviso na próxima atualização. */
+async function precosParaConferir(db, itens) {
+    const saida = new Map();
+    if (!itens.length) return saida;
+
+    const emLotes = async (valores, montar) => {
+        const linhas = [];
+        const unicos = [...new Set(valores.filter(Boolean).map(String))];
+        for (let i = 0; i < unicos.length; i += 90) {
+            const lote = unicos.slice(i, i + 90);
+            const marcas = lote.map((_, k) => `?${k + 1}`).join(",");
+            try {
+                const r = await db.prepare(montar(marcas)).bind(...lote).all();
+                linhas.push(...(r.results || []));
+            } catch (erro) {
+                return [];   // farmácia sem essa tabela: não há referência
+            }
+        }
+        return linhas;
+    };
+
+    const sistema = new Map((await emLotes(itens.map(i => i.ean),
+        (m) => `SELECT ean, preco FROM estoque_foto WHERE ean IN (${m}) AND preco > 0`))
+        .map(l => [String(l.ean), Number(l.preco)]));
+    if (!sistema.size) return saida;
+
+    const codigos = itens.map(i => i.codigo);
+    const promo = new Map((await emLotes(codigos,
+        (m) => `SELECT codigo, preco FROM promocoes WHERE codigo IN (${m}) AND ativo = 1`))
+        .map(l => [String(l.codigo), Number(l.preco)]));
+    const porQtd = new Map((await emLotes(codigos,
+        (m) => `SELECT codigo, tipo, leve, pague, quantidade, preco FROM promocao_quantidade WHERE codigo IN (${m}) AND ativo = 1`))
+        .map(l => [String(l.codigo), l]));
+
+    for (const item of itens) {
+        const cheio = sistema.get(String(item.ean || ""));
+        if (!(cheio > 0)) continue;
+
+        let piso = cheio * 0.5;
+        const p = promo.get(String(item.codigo || ""));
+        if (p > 0) piso = Math.min(piso, p);
+        const q = porQtd.get(String(item.codigo || ""));
+        if (q && q.tipo === "leve-pague" && q.leve > 0) piso = Math.min(piso, cheio * q.pague / q.leve);
+        if (q && q.tipo === "pacote" && q.quantidade > 0 && q.preco > 0) piso = Math.min(piso, q.preco / q.quantidade);
+
+        const vendido = Number(item.preco_unit);
+        if (Number.isFinite(vendido) && vendido < piso - 0.01) {
+            if (!saida.has(item.ref)) saida.set(item.ref, []);
+            saida.get(item.ref).push({
+                descricao: item.descricao, ean: item.ean,
+                preco: Number(vendido.toFixed(2)), sistema: Number(cheio.toFixed(2))
+            });
+        }
+    }
+    return saida;
+}
+
 async function tratarFila(request, env, loja, db) {
 
     const ABERTOS = ["novo", "separando", "receita-ok", "pronto", "saiu"];
@@ -3245,12 +3343,14 @@ async function tratarFila(request, env, loja, db) {
        balcão e cobrar o preço cheio de um cliente que tinha desconto. */
     const cupons = await cuponsPorRef(db, refs);
     const etapas = await etapasPorRef(db, refs);
+    const paraConferir = await precosParaConferir(db, itens.results || []);
 
     return json({
         pedidos: lista.map(p => ({
             ...p,
             etapas: etapas.get(p.ref) || {},
             itens: porRef.get(p.ref) || [],
+            conferir_preco: paraConferir.get(p.ref) || [],
             cupom: cupons.get(p.ref)?.codigo || null,
             desconto: cupons.get(p.ref)?.desconto || 0
         })),
