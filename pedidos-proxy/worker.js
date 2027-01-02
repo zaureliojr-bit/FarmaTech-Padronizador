@@ -3213,11 +3213,14 @@ async function tratarFila(request, env, loja, db) {
                 pagamento, subtotal, frete, total, tem_receita, status
            FROM pedidos
           WHERE status IN ('novo','separando','receita-ok','pronto','saiu')
-          ORDER BY criado_em ASC
+          ORDER BY (status = 'novo') DESC, criado_em DESC
           LIMIT 60`
     ).all();
 
-    const lista = pedidos.results || [];
+    /* Quando passa de 60, quem fica de fora é o esquecido antigo, e
+       nunca o que acabou de entrar: é ele que faz o painel tocar. Na
+       tela a ordem continua sendo a de chegada. */
+    const lista = (pedidos.results || []).sort((a, b) => a.criado_em - b.criado_em);
 
     if (!lista.length) return json({ pedidos: [], abertos: ABERTOS });
 
