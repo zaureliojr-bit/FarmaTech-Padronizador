@@ -206,8 +206,11 @@ console.log("\n4. o que acontece com um desconto forjado");
     conferir("mas sem cupom nenhum", r.cupom === null, JSON.stringify(r));
 
     const gravado = banco.prepare("SELECT total FROM pedidos WHERE ref = 'FORJADO-1'").get();
+    /* Subtotal 100 + frete 10. Até jan/2027 esta linha conferia 10 — o
+       número forjado do JSON — e passava: o servidor aceitava o total
+       que chegava. Ver teste-preco-conferido.mjs. */
     conferir("e o total gravado é o cheio, não o que veio no JSON",
-        gravado.total === 10, JSON.stringify(gravado));
+        gravado.total === 110, JSON.stringify(gravado));
 
     const usos = banco.prepare("SELECT COUNT(*) AS n FROM cupom_usos").get().n;
     conferir("nenhum uso registrado", usos === 0, String(usos));
