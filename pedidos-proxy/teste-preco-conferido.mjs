@@ -156,5 +156,19 @@ console.log("\n3. o que é preço de verdade não é marcado");
     conferir("promoção do painel abaixo da metade do preço", !marcado(promoPainel), JSON.stringify(f.get(promoPainel.ref)?.conferir_preco));
 }
 
+console.log("\n4. cupom recusado: a resposta diz por quê");
+{
+    const { resposta } = await pedido([{ ...FRALDA, qtd: 1, preco: 68.99 }], { cupom: "NAOEXISTE", subtotal: 68.99, total: 61.99 });
+    conferir("o pedido entra sem o desconto", resposta.sucesso === true && resposta.cupom === null && resposta.total === 71.99, JSON.stringify(resposta));
+    conferir("e diz o motivo", typeof resposta.cupom_recusado === "string" && resposta.cupom_recusado.length > 0, JSON.stringify(resposta));
+
+    /* O reenvio do mesmo pedido (a cliente voltou do WhatsApp): sem aviso. */
+    const ref = "T" + n;
+    const r2 = await (await pedir("/pedidos", { metodo: "POST", semSenha: true, corpo: {
+        ref, cliente: "Teste", telefone: "11900000000", entrega: "Entrega", endereco: "Rua A, 1", pagamento: "Pix",
+        subtotal: 68.99, frete: 3, total: 61.99, cupom: "NAOEXISTE", itens: [{ ...FRALDA, qtd: 1, preco: 68.99 }] } })).json();
+    conferir("no reenvio do mesmo pedido, não repete o aviso", r2.sucesso === true && !r2.cupom_recusado, JSON.stringify(r2));
+}
+
 console.log(falhas ? `\n${falhas} falha(s).` : "\nTudo certo.");
 process.exitCode = falhas ? 1 : 0;

@@ -1841,6 +1841,7 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
     /* O banco onde o cupom mora: o desta unidade, ou o da principal
        quando é cupom da rede (ver avaliarCupomNaRede). */
     let dbDoCupom = db;
+    let motivoDoCupom = "";
 
     if (limparCupom(corpo.cupom)) {
 
@@ -1856,6 +1857,7 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
            desconto, e a resposta diz por quê — a tela avisa antes de
            abrir o WhatsApp. */
         if (avaliado.valido) cupom = avaliado;
+        else motivoDoCupom = avaliado.motivo || "O cupom não vale para este pedido.";
 
     }
 
@@ -2056,6 +2058,10 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
         cupom: cupom ? cupom.codigo : null,
         desconto,
         total,
+        /* O porquê do cupom recusado, para o site avisar o cliente de
+           que o total mudou. Fora no reenvio do mesmo pedido: ali o
+           "você já usou" é o uso DESTE pedido, e o desconto já vale. */
+        ...(motivoDoCupom && !jaExiste ? { cupom_recusado: motivoDoCupom } : {}),
         ...(pix ? { pix } : {})
     }, 200, { "Cache-Control": "no-store" });
 
