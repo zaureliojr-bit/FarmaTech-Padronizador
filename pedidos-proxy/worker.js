@@ -1934,25 +1934,34 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
             frete,
             total,
             corpo.temReceita ? 1 : 0
-        ),
-
-        // Se o mesmo ref chegar duas vezes (cliente clicou de novo, rede
-        // instável), o INSERT do pedido não faz nada — mas os itens
-        // entrariam duplicados. Limpar antes deixa a operação repetível.
-        db.prepare(`DELETE FROM pedido_itens WHERE ref = ?1`).bind(ref)
+        )
 
     ];
 
-    linhas.forEach((l) => {
-        comandos.push(
-            db.prepare(
-                `INSERT INTO pedido_itens
-                    (ref, ean, codigo, descricao, qtd, preco_unit, total_item)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7)`
-            ).bind(ref, l.ean, l.codigo, l.descricao, l.qtd, l.preco, l.totalItem)
-        );
-    });
+    /* No reenvio, os itens ficam como entraram. O INSERT do pedido não
+       faz nada quando o ref já existe, então trocar só os itens deixaria
+       o total antigo com uma lista que não soma nele. */
+    if (!jaExiste) {
 
+        // Dois envios ao mesmo tempo passam os dois pelo jaExiste. Limpar
+        // antes é o que impede os itens de entrarem duplicados.
+        comandos.push(db.prepare(`DELETE FROM pedido_itens WHERE ref = ?1`).bind(ref));
+
+        linhas.forEach((l) => {
+            comandos.push(
+                db.prepare(
+                    `INSERT INTO pedido_itens
+                        (ref, ean, codigo, descricao, qtd, preco_unit, total_item)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7)`
+                ).bind(ref, l.ean, l.codigo, l.descricao, l.qtd, l.preco, l.totalItem)
+            );
+        });
+
+    }
+
+    /* O resumo é RECALCULADO dos pedidos, e não somado, como no
+       tratarStatus. Somando, o mesmo pedido reenviado contava de novo: um
+       pedido de R$ 50 enviado duas vezes virava 2 pedidos e R$ 100. */
     comandos.push(
         db.prepare(
             `INSERT INTO clientes
@@ -1962,8 +1971,12 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
                 nome = excluded.nome,
                 ultimo_endereco = COALESCE(NULLIF(excluded.ultimo_endereco,''), clientes.ultimo_endereco),
                 ultimo_pedido = excluded.ultimo_pedido,
-                pedidos = clientes.pedidos + 1,
-                total_gasto = clientes.total_gasto + excluded.total_gasto`
+                pedidos = (SELECT COUNT(*) FROM pedidos p
+                            WHERE p.telefone = clientes.telefone
+                              AND p.status <> 'cancelado'),
+                total_gasto = (SELECT COALESCE(SUM(p.total),0) FROM pedidos p
+                                WHERE p.telefone = clientes.telefone
+                                  AND p.status <> 'cancelado')`
         ).bind(telefone, cliente, endereco, criadoEm, total)
     );
 
@@ -2005,7 +2018,11 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
     }
 
     // batch roda tudo numa transação: ou o pedido inteiro entra, ou nada
-    await db.batch(comandos);
+    const saidas = await db.batch(comandos);
+
+    /* O pedido entrou agora, ou já estava lá? Quem sabe é o INSERT dele,
+       o primeiro do batch — vale até para dois envios ao mesmo tempo. */
+    const entrouAgora = !jaExiste && (saidas[0]?.meta?.changes ?? 1) > 0;
 
     /* Cupom da rede: o uso é gravado no banco da PRINCIPAL, que é onde o
        cupom e o limite moram. Não cabe na transação do pedido — são dois
@@ -2041,9 +2058,14 @@ async function tratarNovoPedido(request, env, db, loja, somentePix = false) {
 
     /* A última etapa do funil, contada aqui e não pelo site: é o único
        lugar que sabe que o pedido entrou mesmo. Fora da transação de
-       propósito — um erro na contagem não pode desfazer a venda. */
-    await registrarEtapa(db, "pedido", criadoEm);
-    await registrarEtapaPedido(db, ref, "novo", criadoEm);
+       propósito — um erro na contagem não pode desfazer a venda.
+
+       Só quando o pedido entrou agora: o reenvio contaria outra venda no
+       funil e trocaria a hora em que o pedido chegou. */
+    if (entrouAgora) {
+        await registrarEtapa(db, "pedido", criadoEm);
+        await registrarEtapaPedido(db, ref, "novo", criadoEm);
+    }
     await registrarRastreio(db, ref, corpo.acompanhar, criadoEm);
 
     /* De onde veio esta venda. Fora da transação pelo mesmo motivo: o
